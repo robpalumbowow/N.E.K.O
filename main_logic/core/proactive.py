@@ -56,6 +56,7 @@ from main_logic.proactive_delivery import (
 )
 # Capture checks and delivery hooks are read through this module.
 from config import ANTI_REPEAT_EXEMPT_SOURCE_TAGS  # noqa: F401
+from config.prompts._gender import prompt_character
 from services.chat_sync.source import mark_turn_origin  # noqa: F401
 from utils.llm_client import AIMessage  # noqa: F401
 from utils.loopback import is_direct_loopback_peer  # noqa: F401
@@ -891,7 +892,8 @@ class ProactiveMixin:
 
     async def trigger_agent_callbacks(self) -> bool:
         """Deliver the pending proactive callbacks on the current session."""
-        return await ProactiveDeliveryCoordinator.for_manager(self).callbacks.trigger_agent_callbacks()
+        with prompt_character(self.lanlan_name):
+            return await ProactiveDeliveryCoordinator.for_manager(self).callbacks.trigger_agent_callbacks()
 
     async def _deliver_agent_callbacks_text(self, callbacks_snapshot: list) -> bool:
         """Deliver one text snapshot while the proactive claim is held."""
@@ -1601,7 +1603,7 @@ class ProactiveMixin:
     def _is_voice_playing(self) -> bool:
         return ProactiveDeliveryCoordinator.for_manager(self)._is_voice_playing()
 
-    def _schedule_proactive_retry(self, delay: float) -> None:
+    def _schedule_proactive_retry(self, delay: float) -> asyncio.TimerHandle | None:
         return ProactiveDeliveryCoordinator.for_manager(self)._schedule_proactive_retry(delay)
 
     def _can_release_proactive(self) -> bool:
@@ -2120,7 +2122,7 @@ class ProactiveMixin:
             _select_callbacks_within_token_budget,
             active_callbacks,
             AGENT_CALLBACK_TOTAL_MAX_TOKENS,
-            lanlan_name=getattr(self, "lanlan_name", "") or "",
+            character_name=getattr(self, "lanlan_name", "") or "",
             master_name=getattr(self, "master_name", "") or "",
         )
         for callback in callbacks_snapshot:
@@ -2298,7 +2300,7 @@ class ProactiveMixin:
             rendered = _build_callback_instruction(
                 active_callbacks,
                 lang=_lang,
-                lanlan_name=getattr(self, "lanlan_name", "") or "",
+                character_name=getattr(self, "lanlan_name", "") or "",
                 master_name=getattr(self, "master_name", "") or "",
                 passive=False,
                 spoken=ProactiveMixin._is_spoken_callback_delivery(self),

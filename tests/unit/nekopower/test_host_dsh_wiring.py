@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import os
 import threading
 from pathlib import Path
@@ -36,12 +37,13 @@ import pytest
 from nekopower.dsh import DshUnavailable
 from nekopower.host.paths import DSH_SESSION_NAME, TRANSCRIPT_NAME
 from nekopower.host.runtimes import RUNTIME_BUILTIN, RUNTIME_DSH
-from nekopower.host.task_agents import _Handed, _Unsaid, _begun_in, _has_transcript
+from nekopower.host.task_agents import _begun_in, _has_transcript
 from tests.unit.nekopower.fakes import ScriptedLLM, call, finish, say
 from tests.unit.nekopower.host_fakes import (
     FakeDecisionLLM,
     FakeDshPlugins,
     make_host,
+    new_work_goes_to,
     outbox,
     scripted_runtime,
     wait_status,
@@ -93,6 +95,7 @@ async def test_three_different_commands_in_one_directory(runtime_name, choice, e
             tmp_path, task_agent_model=model_config, decision_llm=FakeDecisionLLM(), plugins_enabled=lambda: False,
             dsh=Installation(installed=runtime_name == RUNTIME_DSH), dsh_runtime_factory=factory,
         )
+        new_work_goes_to(host, runtime_name)
         try:
             host.permissions.set_asker(answer)
             commission = await _dispatch(host, "Run three fixture commands")
@@ -117,9 +120,8 @@ async def test_three_different_commands_in_one_directory(runtime_name, choice, e
 class Installation:
     """What the host reads and asks of a dsh installation."""
 
-    def __init__(self, *, installed: bool = True, preference: str = "auto") -> None:
+    def __init__(self, *, installed: bool = True) -> None:
         self.is_installed = installed
-        self.preference = preference
         self.forgotten: list[Path] = []
         self.forget: Any = True
         self.removed_with: list[bool] = []
@@ -129,16 +131,8 @@ class Installation:
     def installed(self) -> bool:
         return self.is_installed
 
-    def wanted(self) -> bool:
-        return self.is_installed and self.preference == "auto"
-
     def status(self) -> dict[str, Any]:
-        return {"installed": self.is_installed, "preference": self.preference}
-
-    def set_preference(self, value: str) -> None:
-        if value not in ("auto", "builtin"):
-            raise ValueError(value)
-        self.preference = value
+        return {"installed": self.is_installed}
 
     def forget_session(self, session_dir: Path) -> bool:
         self.forgotten.append(Path(session_dir))
@@ -214,8 +208,12 @@ async def hosts() -> Any:
         await host.shutdown()
 
 
-def _host(hosts: list[Any], tmp_path: Path, llm: Any, installation: Any, **kwargs: Any) -> Any:
+def _host(
+    hosts: list[Any], tmp_path: Path, llm: Any, installation: Any, *, default: str = RUNTIME_DSH, **kwargs: Any
+) -> Any:
     """A host without plugins, whose dsh is ``installation`` and whose runtimes use scripted models.
+
+    New work goes to ``default``: dsh, as for a user who said so, unless a test is about something else.
 
     ``host.fake`` holds what the test steers and reads: the dsh runtimes that
     were made, the factory of the built-in runtime, and how dsh behaves.
@@ -240,6 +238,7 @@ def _host(hosts: list[Any], tmp_path: Path, llm: Any, installation: Any, **kwarg
         dsh_runtime_factory=dsh_factory,
         **kwargs,
     )
+    new_work_goes_to(host, default)
     host.fake = SimpleNamespace(dsh=made, builtin=builtin, behaviour=behaviour)
     hosts.append(host)
     return host
@@ -266,8 +265,8 @@ async def _fallbacks(host: Any, commission_id: str) -> list[dict[str, Any]]:
         (False, "builtin", False, "Open the browser", False),
         (True, "builtin", False, "Open the browser", True),
         (True, "builtin", False, "Explain the browser", False),
-        (True, "auto", False, "Open the browser", False),
-        (True, "auto", True, "Open the browser", True),
+        (True, "dsh", False, "Open the browser", False),
+        (True, "dsh", True, "Open the browser", True),
     ],
 )
 async def test_dispatch_only_mounts_devices_on_a_supported_related_route(
@@ -280,7 +279,7 @@ async def test_dispatch_only_mounts_devices_on_a_supported_related_route(
     if native:
         monkeypatch.setattr(Dsh, "supports_device_schemas", lambda self, model: True, raising=False)
     llm = ScriptedLLM([_report("ready", "done")])
-    host = _host(hosts, tmp_path, llm, Installation(preference=runtime),
+    host = _host(hosts, tmp_path, llm, Installation(), default=runtime,
                  builtins=BuiltinToolProvider(state=lambda group: (True, "")))
     await wait_status(host, await _dispatch(host, text), "done")
     names = {tool["function"]["name"] for tool in llm.overrides[0]["tools"]}
@@ -293,8 +292,8 @@ async def test_dispatch_only_mounts_devices_on_a_supported_related_route(
     ("Summarize the report.", "Open the browser.", {"browser_click"}, True, True),
     ("Take a desktop screenshot.", "Open the browser.", {"computer", "browser_click"}, True, False),
     ("Open the browser.", "Take a desktop screenshot.", {"computer", "browser_click"}, False, False),
-    ("Summarize the report.", _Handed("Open the browser.", ()), set(), None, False),
-    ("Summarize the report.", lambda recipient: _Unsaid("Take a desktop screenshot.", recipient), set(), None, False),
+    ("Summarize the report.", ("host", "Open the browser."), set(), None, False),
+    ("Summarize the report.", ("asked", "Take a desktop screenshot."), set(), None, False),
 ])
 async def test_queued_instructions_choose_the_opening_tools_and_click_target(
     hosts, tmp_path, monkeypatch, dispatch, note, expected, focus, retry,
@@ -312,7 +311,7 @@ async def test_queued_instructions_choose_the_opening_tools_and_click_target(
         specs.append(spec)
         return busy if len(specs) == 1 else next_model
 
-    host = _host(hosts, tmp_path, pick, Installation(preference="builtin"), max_task_agents=1,
+    host = _host(hosts, tmp_path, pick, Installation(), default=RUNTIME_BUILTIN, max_task_agents=1,
                  builtins=BuiltinToolProvider(state=lambda group: (True, "")))
     monkeypatch.setattr(host.task_agents, "_sees_images", AsyncMock(return_value=True))
     await _dispatch(host, "Wait for data.")
@@ -320,9 +319,9 @@ async def test_queued_instructions_choose_the_opening_tools_and_click_target(
     queued = await _dispatch(host, dispatch)
     await host.brain.settle()
     assert host.task_agents.queued == [queued]
-    if callable(note):
-        note = note(queued)
-    assert await host.task_agents.tell(queued, note)
+    # Said by the user, or, where it says so, passed on by the host.
+    kind, note = note if isinstance(note, tuple) else ("said", note)
+    assert await host.task_agents.tell(queued, note, kind=kind)
     if retry:
         # A fresh opening takes the same user sentence from the carried inbox.
         make_spec = host.task_agents._spec
@@ -346,7 +345,43 @@ async def test_queued_instructions_choose_the_opening_tools_and_click_target(
     assert next_model.requests[0][-1]["content"].endswith(ending)
 
 
-@pytest.mark.parametrize("backend", ["builtin", "auto"], ids=["builtin", "dsh"])
+async def test_what_is_said_again_to_a_session_begun_anew_chooses_no_opening_tools(hosts, tmp_path, monkeypatch):
+    """Nor as it is said with the next start, the first having come to nothing: nobody asks for them now."""
+    from nekopower.builtin.provider import BuiltinToolProvider
+    from nekopower.host.paths import TRANSCRIPT_NAMES
+
+    llm = ScriptedLLM([_report("blocked", "waiting"), _report("blocked", "waiting"), _report("ready", "done")])
+    host = _host(hosts, tmp_path, llm, Installation(), default=RUNTIME_BUILTIN,
+                 builtins=BuiltinToolProvider(state=lambda group: (True, "")))
+    agents = host.task_agents
+    monkeypatch.setattr(agents, "_sees_images", AsyncMock(return_value=True))
+    commission_id = await _dispatch(host, "Summarize the report.")
+    await wait_status(host, commission_id, "blocked")
+    await wait_until(lambda: agents.running == [], what="the session being released")
+    assert await agents.tell(commission_id, "Open the browser.")
+    await wait_until(lambda: len(llm.requests) == 2, what="it being taken")
+    await wait_status(host, commission_id, "blocked")
+    await wait_until(lambda: agents.running == [], what="the session being released")
+    # What was said there is gone, being old.
+    session = await host.ledger.get_session((await host.ledger.get(commission_id)).session_id)
+    for name in TRANSCRIPT_NAMES:
+        (Path(session.session_dir) / name).unlink(missing_ok=True)
+    await host.ledger.mark_session_cleared(session.id)
+    with monkeypatch.context() as patched:
+        patched.setattr(agents, "_pay_first_request", AsyncMock(return_value=False))
+        await agents.tell(commission_id, "Please continue.")
+        await wait_status(host, commission_id, "failed")
+        await wait_until(lambda: agents.running == [], what="the session being released")
+    assert await agents.tell(commission_id, "Go on.")
+    await wait_status(host, commission_id, "done")
+    assert re.findall(r"Open the browser\.|Please continue\.|Go on\.", llm.requests[-1][-1]["content"]) == [
+        "Open the browser.", "Please continue.", "Go on.",
+    ]
+    names = {tool["function"]["name"] for tool in llm.overrides[-1]["tools"]}
+    assert names.intersection({"browser_click", "computer"}) == set()
+
+
+@pytest.mark.parametrize("backend", [RUNTIME_BUILTIN, RUNTIME_DSH])
 @pytest.mark.parametrize(("follow_up", "compacted", "expected"), [
     ("点击登录按钮", False, {"browser_click"}), ("继续", False, {"browser_click"}),
     ("继续", "while_queued", {"browser_click"}),
@@ -355,7 +390,7 @@ async def test_queued_instructions_choose_the_opening_tools_and_click_target(
     ("点击登录按钮", True, {"browser_click"}), ("click login", True, {"browser_click"}),
     ("截桌面", True, {"computer"}), ("Click the Start menu", True, {"computer"}),
     ("Switch to Notepad, then click OK", True, {"computer"}),
-    (_Handed("点击登录按钮", ()), True, set()),
+    (("host", "点击登录按钮"), True, set()),
 ])
 async def test_relaunch_uses_current_device_intent_after_a_summary(
     hosts, tmp_path, monkeypatch, backend, follow_up, compacted, expected
@@ -364,7 +399,7 @@ async def test_relaunch_uses_current_device_intent_after_a_summary(
 
     llm = ScriptedLLM([_report("blocked", "waiting for login"), _report("ready", "done")])
     monkeypatch.setattr(Dsh, "supports_device_schemas", lambda self, model: True, raising=False)
-    host = _host(hosts, tmp_path, llm, Installation(preference=backend),
+    host = _host(hosts, tmp_path, llm, Installation(), default=backend,
                  builtins=BuiltinToolProvider(state=lambda group: (True, "")))
     monkeypatch.setattr(host.task_agents, "_sees_images", AsyncMock(return_value=True))
     commission_id = await _dispatch(host, "打开浏览器")
@@ -377,10 +412,11 @@ async def test_relaunch_uses_current_device_intent_after_a_summary(
         # A previous commission may finish a summary while this one waits to open.
         summary_at = commission.created_at if compacted == "while_queued" else host.ledger._clock()
         await host.ledger.update_session(commission.session_id, compacted_at=summary_at)
-    assert await host.task_agents.tell(commission_id, follow_up)
+    kind, follow_up = follow_up if isinstance(follow_up, tuple) else ("said", follow_up)
+    assert await host.task_agents.tell(commission_id, follow_up, kind=kind)
     await wait_status(host, commission_id, "done")
     assert len(llm.overrides) == 2
-    assert bool(host.fake.dsh) == (backend == "auto")
+    assert bool(host.fake.dsh) == (backend == RUNTIME_DSH)
     for request, devices in zip(llm.overrides, [{"browser_click"}, expected], strict=True):
         names = {tool["function"]["name"] for tool in request["tools"]}
         assert names.intersection({"browser_click", "computer"}) == devices
@@ -531,6 +567,7 @@ async def test_pinned_dsh_summary_is_recorded_and_a_sleeping_commission_wakes_wi
         host = make_host(tmp_path, task_agent_model=model_config, decision_llm=FakeDecisionLLM(),
                          builtins=provider,
                          plugins_enabled=lambda: False, dsh=Installation(), dsh_runtime_factory=factory)
+        new_work_goes_to(host, RUNTIME_DSH)
         try:
             await host.permission_store.set_mode("browser", "allow")
             commission_id = await _dispatch(host, "打开浏览器")
@@ -583,7 +620,20 @@ async def test_pinned_dsh_summary_is_recorded_and_a_sleeping_commission_wakes_wi
             await host.shutdown()
 
 
-async def test_a_commission_runs_in_dsh_once_dsh_is_installed(hosts, tmp_path):
+async def test_new_work_goes_to_the_built_in_runtime_though_dsh_is_installed(hosts, tmp_path):
+    host = _host(hosts, tmp_path, ScriptedLLM([_report("ready", "sorted")]), Installation())
+    # As for a user who set nothing, and one whose setting an earlier build wrote.
+    host.paths.runtimes_json().unlink()
+    host.paths.dsh().mkdir(parents=True, exist_ok=True)
+    (host.paths.dsh() / "settings.json").write_text('{"use": "auto"}', encoding="utf-8")
+
+    done = await wait_status(host, await _dispatch(host, "sort the photos"), "done")
+
+    assert done.runtime == RUNTIME_BUILTIN and host.fake.dsh == []
+    assert await _fallbacks(host, done.id) == []
+
+
+async def test_a_commission_runs_in_dsh_where_the_user_has_new_work_go_there(hosts, tmp_path):
     host = _host(hosts, tmp_path, ScriptedLLM([_report("ready", "sorted 12 photos")]), Installation())
 
     done = await wait_status(host, await _dispatch(host, "sort the photos"), "done")
@@ -600,7 +650,8 @@ async def test_a_commission_runs_in_dsh_once_dsh_is_installed(hosts, tmp_path):
 
 
 async def test_a_commission_stays_in_the_built_in_runtime_when_the_user_switched_dsh_off(hosts, tmp_path):
-    host = _host(hosts, tmp_path, ScriptedLLM([_report("ready", "sorted")]), Installation(preference="builtin"))
+    host = _host(hosts, tmp_path, ScriptedLLM([_report("ready", "sorted")]), Installation())
+    await host.set_default_runtime(RUNTIME_BUILTIN)
 
     done = await wait_status(host, await _dispatch(host, "sort the photos"), "done")
 
@@ -620,14 +671,14 @@ async def test_manual_builtin_after_failure_is_not_a_runtime_fallback(hosts, tmp
     assert first.runtime == RUNTIME_BUILTIN and len(await _fallbacks(host, first.id)) == 1
 
     host.fake.behaviour.clear()
-    await host.set_dsh_preference("builtin")
+    await host.set_default_runtime(RUNTIME_BUILTIN)
     second = await wait_status(host, await _dispatch(host, "back up the notes"), "done")
     assert second.runtime == RUNTIME_BUILTIN
     assert await _fallbacks(host, second.id) == []
 
-    # Switching back to auto does not clear the failed process cooldown.
+    # Switching back to dsh does not clear the failed process cooldown.
     llm.add(*_report("ready", "third"))
-    await host.set_dsh_preference("auto")
+    await host.set_default_runtime(RUNTIME_DSH)
     third = await wait_status(host, await _dispatch(host, "plan the trip"), "done")
     assert third.runtime == RUNTIME_BUILTIN
     assert "a moment ago" in (await _fallbacks(host, third.id))[0]["reason"]
@@ -764,7 +815,7 @@ async def test_a_commission_that_began_in_dsh_goes_on_there_whatever_was_switche
     await wait_status(host, commission_id, "failed")
     await wait_until(lambda: host.task_agents.running == [], what="the session being released")
 
-    installation.preference = "builtin"
+    await host.set_default_runtime(RUNTIME_BUILTIN)
     assert await host.tell(commission_id, "it is on drive D")
     done = await wait_status(host, commission_id, "done")
 
@@ -795,6 +846,24 @@ async def test_a_commission_that_began_in_a_dsh_that_was_removed_starts_over_in_
     ]
     # Nothing of what was said is there: it is told the commission again, then what the user said.
     assert _told_anew(llm.requests[-1], commission_id, "sort the photos", "it is on drive D")
+
+
+async def test_the_built_in_runtime_that_takes_over_is_told_what_was_said_to_it_in_dsh(hosts, tmp_path):
+    llm = ScriptedLLM([_report("failed", "the folder is missing"), _report("failed", "it is locked"), _report("ready", "found it")])
+    host = _host(hosts, tmp_path, llm, Installation())
+    commission_id = await _dispatch(host, "sort the photos")
+    for said in ("it is on drive D", "unlock it first"):
+        await wait_status(host, commission_id, "failed")
+        await wait_until(lambda: host.task_agents.running == [], what="the session being released")
+        if said == "unlock it first":
+            await host.uninstall_dsh()
+        assert await host.tell(commission_id, said)
+    done = await wait_status(host, commission_id, "done")
+
+    assert done.runtime == RUNTIME_BUILTIN
+    # As it is opened there: in the order it was said, each once. (What this fake dsh was told is in its record too.)
+    heard = "\n".join(str(message.get("content")) for message in llm.requests[-1]).split(f"Commission {commission_id}")[-1]
+    assert re.findall("it is on drive D|unlock it first", heard) == ["it is on drive D", "unlock it first"]
 
 
 async def test_a_commission_dsh_will_not_take_up_again_starts_over_in_the_built_in_runtime_knowing_what_it_is(
@@ -921,21 +990,21 @@ def _last_user_message(messages: list[dict[str, Any]]) -> str:
 
 
 @pytest.mark.parametrize(
-    ("parent_runtime", "preference", "expected"),
+    ("parent_runtime", "default", "expected"),
     [
         # Where the one that started it runs, whatever the user wants for new commissions.
-        (RUNTIME_DSH, "builtin", RUNTIME_DSH),
-        (RUNTIME_BUILTIN, "auto", RUNTIME_BUILTIN),
+        (RUNTIME_DSH, RUNTIME_BUILTIN, RUNTIME_DSH),
+        (RUNTIME_BUILTIN, RUNTIME_DSH, RUNTIME_BUILTIN),
         # A parent that never ran anywhere tells nothing.
-        (None, "auto", RUNTIME_DSH),
+        (None, RUNTIME_DSH, RUNTIME_DSH),
     ],
 )
 async def test_a_task_agent_started_by_another_runs_where_that_one_runs(
-    hosts, tmp_path, monkeypatch, parent_runtime, preference, expected
+    hosts, tmp_path, monkeypatch, parent_runtime, default, expected
 ):
     from nekopower.runtime import ModelConfig
 
-    host = _host(hosts, tmp_path, ScriptedLLM(), Installation(preference=preference))
+    host = _host(hosts, tmp_path, ScriptedLLM(), Installation(), default=default)
 
     async def get(commission_id: str) -> Any:
         assert commission_id == "the-parent"
@@ -944,7 +1013,9 @@ async def test_a_task_agent_started_by_another_runs_where_that_one_runs(
     monkeypatch.setattr(host.ledger, "get", get)
     model = ModelConfig(**await model_with_an_address())
 
-    name, _runtime, note = await host.task_agents._choose_runtime(SimpleNamespace(parent_id="the-parent"), model, None)
+    child, kept = SimpleNamespace(parent_id="the-parent"), SimpleNamespace(wanted_runtime="", kind="child")
+    where = await host.task_agents._destination_of(child, kept, SimpleNamespace(runtime=""), None)
+    name, _runtime, note = await host.task_agents._choose_runtime(model, where)
 
     assert (name, note) == (expected, None)
 
@@ -1415,19 +1486,13 @@ async def test_a_command_that_adds_a_plugin_and_touches_the_space_is_asked_about
 async def test_builtin_plugin_approval_belongs_only_to_the_driver_owning_the_command(
     hosts, tmp_path, monkeypatch, provider
 ):
-    from nekopower import runtime_drivers
-
-    register = runtime_drivers.installation_driver
-
-    def named_driver(*args, **kwargs):
-        driver = register(*args, **kwargs)
-        driver.name = provider
-        return driver
-
-    monkeypatch.setattr(runtime_drivers, "installation_driver", named_driver)
-    installation = Installation(preference="builtin")
+    installation = Installation()
     llm, release = _waiting_llm()
-    host = _host(hosts, tmp_path, llm, installation)
+    host = _host(hosts, tmp_path, llm, installation, default=RUNTIME_BUILTIN)
+    if provider != RUNTIME_DSH:
+        # The one runtime registered beside the built-in one is another than the command's.
+        registry = host.task_agents._runtimes
+        registry._optional[provider] = registry._optional.pop(RUNTIME_DSH)
     # A general allow must not make an unrelated provider an approval target.
     await host.permission_store.set_mode("run_command", "allow")
     answer = AsyncMock(return_value="once")
@@ -1603,9 +1668,16 @@ async def test_the_switch_and_the_plugins_are_read_and_set_through_the_host(host
     installation = Installation()
     host = _host(hosts, tmp_path, ScriptedLLM(), installation)
 
-    assert (await host.set_dsh_preference("builtin"))["preference"] == "builtin" and installation.preference == "builtin"
+    status = await host.dsh_status()
+    assert (status["preference"], status["in_use"]) == (RUNTIME_DSH, True)
+    # "auto" is what an earlier build had: dsh wherever it is installed. It is the built-in runtime now.
+    for preference in (RUNTIME_BUILTIN, "auto"):
+        await host.set_default_runtime(RUNTIME_DSH)
+        status = await host.set_dsh_preference(preference)
+        assert (status["preference"], status["in_use"]) == (RUNTIME_BUILTIN, False)
     with pytest.raises(ValueError):
         await host.set_dsh_preference("whatever")
+    assert await host.default_runtime() == RUNTIME_BUILTIN
     assert (await host.dsh_plugins())["plugins"] == [{"name": "a-plugin", "enabled": True}]
     # What it loads is looked up only for a dsh that is there; what runs is told by the runtime.
     assert installation.plugin_manager.looked == 1 and installation.plugin_manager.running == []
@@ -1649,7 +1721,7 @@ async def test_shutting_the_host_down_ends_every_runtime_that_was_started(hosts,
     llm = ScriptedLLM([_report("ready", "one"), _report("ready", "two")])
     host = _host(hosts, tmp_path, llm, installation)
     await wait_status(host, await _dispatch(host, "sort the photos"), "done")
-    installation.preference = "builtin"
+    await host.set_default_runtime(RUNTIME_BUILTIN)
     await wait_status(host, await _dispatch(host, "back up the notes"), "done")
     (builtin,) = host.fake.builtin.created
     stopped: list[str] = []
@@ -1749,6 +1821,7 @@ async def test_stock_job_list_uses_the_other_tool_policy(tmp_path, mode, choice,
             return dict(model="fixture", base_url=model.base_url, api_key="local", auto_extra_body=False)
         host = make_host(tmp_path, task_agent_model=model_config, decision_llm=FakeDecisionLLM(),
                          plugins_enabled=lambda: False, dsh=Installation(installed=True), dsh_runtime_factory=factory)
+        new_work_goes_to(host, RUNTIME_DSH)
         try:
             await host.permission_store.set_mode("other", mode)
             host.permissions.set_asker(answer)

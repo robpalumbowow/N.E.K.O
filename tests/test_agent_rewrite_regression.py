@@ -3,7 +3,6 @@ import asyncio
 import json
 import re
 import socket
-import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -14,6 +13,7 @@ from utils.config_manager import ConfigManager, get_config_manager
 
 from tests.support.shell_template import expand_init_domains
 from tests.static_app_parts import read_js_parts, read_path_or_parts
+from tests.support.loop_waits import WaitBudget
 from tests.yui_guide_director_parts import DIRECTOR_SCRIPT_NAMES, read_director_source
 
 
@@ -1642,7 +1642,7 @@ def test_home_yui_guide_avatar_override_does_not_persist_tutorial_model():
     assert "reloadOptions.skipIdleRestore = true;" in reload_tutorial_block
     assert "reloadOptions.skipPersistentExpressions = true;" in reload_tutorial_block
     assert "reloadOptions.deferRevealPrepared = deferRevealPrepared;" in reload_tutorial_block
-    assert "await window.handleModelReload(lanlanName, reloadOptions);" in reload_tutorial_block
+    assert "await window.handleModelReload(characterName, reloadOptions);" in reload_tutorial_block
     assert "临时模型热切换失败，改用直接 Live2D 加载" in reload_tutorial_block
     assert "if (!useTemporaryConfig)" in reload_tutorial_block
     assert "throw error;" in reload_tutorial_block
@@ -1655,7 +1655,7 @@ def test_home_yui_guide_avatar_override_does_not_persist_tutorial_model():
     assert "await this.waitForLive2dModelLoadIdleOrThrow('before-direct-tutorial-load');" in reload_tutorial_block
     assert reload_tutorial_block.index(
         "await this.waitForLive2dModelLoadIdleOrThrow('before-handle-model-reload');"
-    ) < reload_tutorial_block.index("await window.handleModelReload(lanlanName, reloadOptions);")
+    ) < reload_tutorial_block.index("await window.handleModelReload(characterName, reloadOptions);")
     assert "const remainingMs = Math.max(0, maxWaitTime - (Date.now() - startedAt));" in tutorial_source
     assert "const live2dIdle = await this.waitForLive2dModelLoadIdle(remainingMs);" in tutorial_source
     assert "return true;" in tutorial_source
@@ -2324,7 +2324,7 @@ def test_callback_instruction_renders_blocked_plugin_result_as_not_executed():
             }
         ],
         lang="zh",
-        lanlan_name="小天",
+        character_name="小天",
         master_name="主人",
     )
 
@@ -2439,7 +2439,7 @@ def test_agent_command_set_agent_enabled_reports_free_version_and_refreshes_capa
     # Whether the tools can be used is worked out from the configuration and
     # this computer, in the background after the request's own writes;
     # nothing is sent to the agent model to find it out.
-    assert "_create_tracked_task(_refresh_tool_capabilities_and_tell(lanlan_name))" in func_src
+    assert "_create_tracked_task(_refresh_tool_capabilities_and_tell(character_name))" in func_src
     assert "if not was_on:" in func_src
     assert "await _refresh_tool_capabilities()" not in func_src
     assert "model_probe" not in func_src and "connectivity_check" not in func_src
@@ -2478,7 +2478,7 @@ def test_agent_ui_v2_free_warning_accepts_command_gate_shape():
 def test_agent_ui_v2_keeps_agent_status_short_during_tutorial():
     source = Path("static/js/agent_ui_v2.js").read_text(encoding="utf-8")
     status_block = source.split("const setStatus = (msg, options) => {", 1)[1].split(
-        "const currentLanlanName",
+        "const currentCharacterName",
         1,
     )[0]
 
@@ -2692,7 +2692,7 @@ async def test_agent_event_bus_publish_turn_check_reliably_with_ack():
     bus.set_main_bridge(bridge)
     try:
         ok = await bus.publish_turn_check_reliably(
-            lanlan_name="Tian",
+            character_name="Tian",
             user_text="帮我打开系统计算器",
             reply_text="好的，我这就去打开",
             ack_timeout_s=0.2,
@@ -2718,7 +2718,7 @@ async def test_agent_event_bus_publish_turn_check_reliably_without_bridge_return
 
     bus.set_main_bridge(None)
     ok = await bus.publish_turn_check_reliably(
-        lanlan_name="Tian",
+        character_name="Tian",
         user_text="hello",
         reply_text="hi",
         ack_timeout_s=0.05,
@@ -2744,8 +2744,8 @@ def _reserve_free_loopback_ports(count: int) -> list[int]:
 
 
 async def _wait_until(predicate, *, timeout_s: float = 2.0, interval_s: float = 0.02) -> bool:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    budget = WaitBudget(timeout_s)
+    while not budget.spent():
         if predicate():
             return True
         await asyncio.sleep(interval_s)
@@ -2850,7 +2850,7 @@ async def test_zmq_bridge_end_to_end(monkeypatch):
 
         bus.set_main_bridge(main_bridge)
         ok = await bus.publish_turn_check_reliably(
-            lanlan_name="TestChar",
+            character_name="TestChar",
             user_text="hello",
             reply_text="hi there",
             ack_timeout_s=2.0,
@@ -2916,12 +2916,12 @@ async def test_zmq_pubsub_roundtrip(monkeypatch):
         bus.set_main_bridge(main_br)
         # ZMQ PUB/SUB subscriptions connect asynchronously; retry briefly until delivered.
         delivered = False
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
+        budget = WaitBudget(2.0)
+        while not budget.spent():
             await main_br.publish_session_event({"event_type": "turn_end", "data": 42})
             if await _wait_until(
                 lambda: any(e.get("event_type") == "turn_end" for e in received),
-                timeout_s=0.25,
+                timeout_s=0.1,  # No longer than what the budget charges a round.
             ):
                 delivered = True
                 break
@@ -3134,7 +3134,7 @@ async def test_turn_check_reliably_retries_on_timeout():
     bus.set_main_bridge(bridge)
     try:
         ok = await bus.publish_turn_check_reliably(
-            lanlan_name="Test",
+            character_name="Test",
             user_text="hi",
             reply_text="hello",
             ack_timeout_s=0.05,
@@ -3174,7 +3174,7 @@ async def test_turn_check_reliably_returns_true_on_delayed_ack():
     bus.set_main_bridge(bridge)
     try:
         ok = await bus.publish_turn_check_reliably(
-            lanlan_name="Test",
+            character_name="Test",
             user_text="hi",
             reply_text="hello",
             ack_timeout_s=0.5,
@@ -3237,7 +3237,7 @@ async def test_cross_server_publish_returns_true_on_success(monkeypatch):
     ok = await _publish_turn_check_with_fallback("Tian", "turn_end", list(_TURN_CHECK_EXCHANGE))
     assert ok is True
     assert len(calls) == 1
-    assert calls[0]["lanlan_name"] == "Tian"
+    assert calls[0]["character_name"] == "Tian"
     assert calls[0]["user_text"] == "hi"
     assert calls[0]["reply_text"] == "hello"
     for legacy_key in ("messages", "trigger", "proactive"):
@@ -3567,11 +3567,11 @@ async def test_concurrent_turn_checks_match_acks_correctly():
     try:
         results = await asyncio.gather(
             bus.publish_turn_check_reliably(
-                lanlan_name="req1", user_text="u", reply_text="r",
+                character_name="req1", user_text="u", reply_text="r",
                 ack_timeout_s=1.0, retries=0,
             ),
             bus.publish_turn_check_reliably(
-                lanlan_name="req2", user_text="u", reply_text="r",
+                character_name="req2", user_text="u", reply_text="r",
                 ack_timeout_s=1.0, retries=0,
             ),
         )

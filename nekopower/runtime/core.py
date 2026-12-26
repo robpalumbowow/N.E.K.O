@@ -94,6 +94,12 @@ class AgentRuntime(Protocol):
     ) -> None:
         """Soft-interrupt the active run and continue immediately with ``text`` in the same session."""
 
+    async def withdraw(self, session_id: str, serial: int) -> None:
+        """Take back a text by the number it was sent under, where the session has not come to it: a ``withdrawn`` event says so.
+
+        A host may meet a runtime without this one: nothing it was given is taken back then.
+        """
+
     async def ask_ephemeral(self, session_id: str, ask_id: str, question: str) -> None:
         """Run a zero-tool, non-persisted one-shot side question reusing the session's prefix."""
 
@@ -174,6 +180,10 @@ class RuntimeCore:
     @property
     def session_ids(self) -> list[str]:
         return list(self._sessions)
+
+    def opened(self, session_id: str) -> TaskAgentSession | None:
+        """Return a session that is open here, None for any other."""
+        return self._sessions.get(session_id)
 
     @property
     def idle(self) -> bool:
@@ -263,6 +273,8 @@ class RuntimeCore:
                 serial=command.serial,
                 spare_background_jobs=command.spare_background_jobs,
             )
+        elif isinstance(command, protocol.WithdrawCommand):
+            self.withdraw(command.session_id, command.serial)
         elif isinstance(command, protocol.AskEphemeralCommand):
             self.ask_ephemeral(command.session_id, command.ask_id, command.question)
         elif isinstance(command, protocol.CancelEphemeralCommand):
@@ -428,20 +440,20 @@ class RuntimeCore:
             del self._starting[session_id]
             opening.set_result(None)
 
-    def _text_command(self, session_id: str, command: str, text: str, serial: int | None, **options: Any) -> None:
-        # ``serial`` is the sender's number for this text: said with the
+    def _text_command(self, session_id: str, command: str, text: str, number: int | None, **options: Any) -> None:
+        # ``number`` is the sender's number for this text: said with the
         # refusal, so the sender knows which of its texts was refused.
         if self._shutdowns:
             # New work would begin behind the back of the shutdown.
-            self._reject(session_id, command, "the runtime is shutting down", serial)
+            self._reject(session_id, command, "the runtime is shutting down", number)
             return
-        session = self._session(session_id, command, serial)
+        session = self._session(session_id, command, number)
         if session is None:
             return
         try:
             getattr(session, command)(text, **options)
         except SessionError as exc:
-            self._reject(session_id, command, str(exc), serial)
+            self._reject(session_id, command, str(exc), number)
 
     def prompt(
         self,
@@ -459,10 +471,10 @@ class RuntimeCore:
         self._text_command(session_id, "prompt", text, serial, **options)
 
     def steer(self, session_id: str, text: str, *, human: bool = True, serial: int | None = None) -> None:
-        self._text_command(session_id, "steer", text, serial, human=human)
+        self._text_command(session_id, "steer", text, serial, human=human, **({} if serial is None else {"serial": serial}))
 
     def follow_up(self, session_id: str, text: str, *, human: bool = True, serial: int | None = None) -> None:
-        self._text_command(session_id, "follow_up", text, serial, human=human)
+        self._text_command(session_id, "follow_up", text, serial, human=human, **({} if serial is None else {"serial": serial}))
 
     def abort(
         self, session_id: str, *, keep_queue: bool = False, spare_background_jobs: bool = False
@@ -488,6 +500,11 @@ class RuntimeCore:
             human=human,
             spare_background_jobs=spare_background_jobs,
         )
+
+    def withdraw(self, session_id: str, serial: int) -> None:
+        session = self._session(session_id, "withdraw", serial)
+        if session is not None:
+            session.withdraw(serial)
 
     def ask_ephemeral(self, session_id: str, ask_id: str, question: str) -> None:
         if self._shutdowns:
@@ -609,6 +626,26 @@ class RuntimeCore:
             self._shutdowns -= 1
 
 
+class LiveView:
+    """What a host in the same process may look up of a session that is open; it changes nothing."""
+
+    def __init__(self, session: TaskAgentSession) -> None:
+        self._session = session
+
+    def background_activity(self) -> bool:
+        """Whether a job or a monitor of it is at work, or about to wake it."""
+        jobs, monitors = self._session.jobs, self._session.monitors
+        return bool(jobs.running() or jobs.waking() or monitors.active_monitors() or monitors.waking())
+
+    def answers_aside(self) -> bool:
+        """Whether a question beside its conversation is being answered (``ask_ephemeral``)."""
+        return bool(self._session._ephemeral_tasks)
+
+    async def context_breakdown(self) -> dict[str, Any]:
+        """Return what its context holds now, by part, as its next request would send it."""
+        return await self._session.context_breakdown()
+
+
 class InProcessRuntime:
     """``AgentRuntime`` running in the caller's process, on the caller's loop."""
 
@@ -624,6 +661,11 @@ class InProcessRuntime:
     @property
     def core(self) -> RuntimeCore:
         return self._core
+
+    def live_view(self, session_id: str) -> LiveView | None:
+        """Return a read-only look into a session that is open here, None for any other."""
+        session = self._core.opened(session_id)
+        return LiveView(session) if session is not None else None
 
     async def start(self, spec: protocol.TaskAgentSpec) -> None:
         await self._core.handle(protocol.StartCommand(spec=spec))
@@ -691,6 +733,9 @@ class InProcessRuntime:
                 spare_background_jobs=spare_background_jobs,
             )
         )
+
+    async def withdraw(self, session_id: str, serial: int) -> None:
+        await self._core.handle(protocol.WithdrawCommand(session_id=session_id, serial=serial))
 
     async def ask_ephemeral(self, session_id: str, ask_id: str, question: str) -> None:
         await self._core.handle(

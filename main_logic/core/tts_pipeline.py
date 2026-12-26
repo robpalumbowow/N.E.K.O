@@ -25,6 +25,7 @@ from main_logic import core as _core_facade
 
 from ._collaborator import SessionCollaborator
 from ._shared import logger
+from .session_records import SessionOwner
 from .tts_records import TtsRuntimeRecord
 
 
@@ -53,15 +54,22 @@ class TtsPipelineCoordinator(SessionCollaborator):
         what leaked meanwhile is dropped) and ``_finish_tts_clear``.
         ``still_owned``, when given, is rechecked before draining leaked
         responses and again under ``tts_cache_lock`` before clearing pending
-        caches, so an overtaken caller leaves successor speech untouched.
+        caches. A speech id change during this clear always leaves successor
+        audio alone and returns False. Otherwise preserve the legacy None result.
         """
         host = self._host
+        speech_id = getattr(host, "current_speech_id", None)
         interrupt = host._interrupt_tts_now()
-        await host._let_tts_interrupt_land(interrupt, still_owned=still_owned)
-        if still_owned is None:
-            await host._finish_tts_clear(interrupt)
-        else:
-            await host._finish_tts_clear(interrupt, still_owned=still_owned)
+
+        def owns_speech():
+            return getattr(host, "current_speech_id", None) == speech_id and (
+                still_owned is None or still_owned()
+            )
+
+        await host._let_tts_interrupt_land(interrupt, still_owned=owns_speech)
+        await host._finish_tts_clear(interrupt, still_owned=owns_speech)
+        if getattr(host, "current_speech_id", None) != speech_id:
+            return False
 
     @staticmethod
     def _drain_tts_responses(response_queue, runtime=None) -> None:
@@ -230,13 +238,16 @@ class TtsPipelineCoordinator(SessionCollaborator):
                     or not host._tts_output_is_current()):
                 return
             if still_owned is not None and not still_owned():
-                # Successor speech already took over: prune only chunks belonging
-                # to the interrupted speech_id and preserve successor state.
-                if speech_id is not None:
+                # A replacement session can reuse the same speech id. Only
+                # prune audio that can be distinguished from the current turn.
+                if speech_id is not None and speech_id != getattr(host, "current_speech_id", None):
                     host.tts_pending_chunks[:] = [
                         chunk for chunk in host.tts_pending_chunks
                         if chunk[0] != speech_id
                     ]
+                    if speech_id == getattr(host, "_tts_replay_speech_id", None):
+                        host._reset_tts_replay_state()
+                    host._discard_pending_ai_voice_echo(speech_id=speech_id)
                 return
             host.tts_pending_chunks.clear()
             # Clear queued again: during the 20ms above, concurrent paths (finish_proactive_delivery,
@@ -624,7 +635,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
         from . import tts_runtime as bridge
 
         host = self._host
-        expected_session = getattr(host, "session", None)
+        owner = SessionOwner.capture(host)
         expected_use_tts = getattr(host, "use_tts", None)
         deadline_getter = getattr(host, "_current_start_deadline", None)
         deadline = deadline_getter() if callable(deadline_getter) else None
@@ -638,7 +649,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
                 return host._activate_configured_tts_fallback(failure_stage)
             except bridge.TtsCapacityError:
                 if (
-                    getattr(host, "session", None) is not expected_session
+                    not owner.is_current(host)
                     or getattr(host, "use_tts", None) != expected_use_tts
                 ):
                     return False
@@ -684,7 +695,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
                     )
                 except asyncio.TimeoutError as error:
                     if (
-                        getattr(host, "session", None) is not expected_session
+                        not owner.is_current(host)
                         or getattr(host, "use_tts", None) != expected_use_tts
                         or getattr(host, "_tts_runtime", None) is not runtime
                         or (runtime is not None and
@@ -706,7 +717,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
                     if callable(notify_tts_state):
                         notify_tts_state(runtime)
                 if (
-                    getattr(host, "session", None) is not expected_session
+                    not owner.is_current(host)
                     or getattr(host, "use_tts", None) != expected_use_tts
                     or getattr(host, "_tts_runtime", None) is not runtime
                     or (waiting_for_retirement and
@@ -904,7 +915,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
         # Fallback still needs a consumer even when there is nothing left to await.
         if not cleanup_tasks and fallback_stage is None:
             return
-        expected_session = getattr(host, "session", None)
+        owner = SessionOwner.capture(host)
         expected_use_tts = getattr(host, "use_tts", None)
         expected_runtime = getattr(host, "_tts_runtime", None)
         expected_thread = getattr(host, "tts_thread", None)
@@ -926,7 +937,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
                     await asyncio.sleep(remaining)
                 if (
                     asyncio.current_task() is not host._tts_respawn_task
-                    or getattr(host, "session", None) is not expected_session
+                    or not owner.is_current(host)
                     or getattr(host, "use_tts", None) != expected_use_tts
                     or getattr(host, "_tts_runtime", None) is not expected_runtime
                     or getattr(host, "tts_thread", None) is not expected_thread
@@ -1218,9 +1229,9 @@ class TtsPipelineCoordinator(SessionCollaborator):
                                     host._tts_respawn_task.cancel()
                                     host._tts_respawn_task = None
                                 # Capture current session identity and TTS flag to prevent cross-session respawn.
-                                _expected_session = host.session
+                                _expected_owner = SessionOwner.capture(host)
                                 _expected_use_tts = host.use_tts
-                                async def _delayed_respawn(_expected_session=_expected_session,
+                                async def _delayed_respawn(_expected_owner=_expected_owner,
                                                            _expected_use_tts=_expected_use_tts,
                                                            _expected_runtime=runtime,
                                                            _delay=respawn_delay):
@@ -1229,7 +1240,7 @@ class TtsPipelineCoordinator(SessionCollaborator):
                                         return
                                     if not host.is_active or host.tts_ready:
                                         return
-                                    if host.session is not _expected_session or host.use_tts != _expected_use_tts:
+                                    if not _expected_owner.is_current(host) or host.use_tts != _expected_use_tts:
                                         logger.info("🔄 TTS 延迟重试：会话已变更，跳过 respawn")
                                         return
                                     logger.info("🔄 TTS 延迟重试：尝试重新拉起 Worker...")

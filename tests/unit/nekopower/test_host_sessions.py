@@ -38,6 +38,8 @@ from tests.unit.nekopower.host_fakes import (
     pick_plugin,
     scripted_runtime,
     scripts_by_commission,
+    to_be_said,
+    untold,
     wait_status,
     wait_until,
 )
@@ -232,7 +234,7 @@ async def test_a_commission_waiting_for_the_user_keeps_its_session_and_the_next_
     await wait_until(
         lambda: host.task_agents._sessions[first.commission_id].run_ended, what="the asking run ending"
     )
-    await host.task_agents._runtime.close(first.commission_id)
+    await host.task_agents._builtin_runtime.close(first.commission_id)
     await _released(host, first.commission_id)
     assert host.task_agents._held_by == {first.commission_id: first.commission_id}
     assert (await host.ledger.get(second.commission_id)).status == "queued"
@@ -267,7 +269,7 @@ async def test_stopping_a_commission_that_waits_without_a_place_lets_the_next_on
     )
     # The runtime closes the idle session, as one with nothing to do does: the commission
     # goes on waiting, and holding its session, with no place in a runtime.
-    await host.task_agents._runtime.close(first.commission_id)
+    await host.task_agents._builtin_runtime.close(first.commission_id)
     await _released(host, first.commission_id)
     assert host.task_agents._held_by == {first.commission_id: first.commission_id}
     assert (await host.ledger.get(second.commission_id)).status == "queued"
@@ -372,7 +374,7 @@ async def test_stopping_a_commission_that_waits_for_a_place_to_be_answered_at_le
         lambda: host.task_agents._sessions[first.commission_id].run_ended, what="the asking run ending"
     )
     # The runtime closes the idle session; the one place goes to something else.
-    await host.task_agents._runtime.close(first.commission_id)
+    await host.task_agents._builtin_runtime.close(first.commission_id)
     await _released(host, first.commission_id)
     other = await _dispatch(host, "sort the photos")
     await wait_status(host, other.commission_id, "working")
@@ -414,7 +416,7 @@ async def test_a_commission_stopped_while_it_is_being_queued_again_lets_its_sess
     await wait_until(
         lambda: host.task_agents._sessions[first.commission_id].run_ended, what="the asking run ending"
     )
-    await host.task_agents._runtime.close(first.commission_id)
+    await host.task_agents._builtin_runtime.close(first.commission_id)
     await _released(host, first.commission_id)
     other = await _dispatch(host, "sort the photos")
     await wait_status(host, other.commission_id, "working")
@@ -601,7 +603,7 @@ async def test_a_commission_is_not_queued_before_one_whose_work_is_begun(hosts, 
     agents = _host(hosts, tmp_path, ScriptedLLM([])).task_agents
     agents._session_of.update(begun="shop", later="shop", earlier="shop", unknown="shop")
     assert [agents._queue_as_filed("begun", 2), agents._queue_as_filed("later", 3)] == [0, 1]
-    agents._resume["begun"] = "go on"
+    agents._again.add("begun")
 
     assert agents._queue_as_filed("earlier", 1) == 1
     assert agents._queue_as_filed("unknown", None) == 3
@@ -1858,7 +1860,7 @@ async def test_a_commission_being_set_up_again_gets_no_work_once_everything_was_
     assert agents.running == [] and agents.queued == [] and len(llm.requests) == 1
     assert len(await _events(host, first.commission_id, "opened")) == 1
     # What it was to be told went with the stop.
-    assert first.commission_id not in agents._notes
+    assert untold(agents, first.commission_id) == []
     await _let_go(host)
 
     assert await agents.tell(first.commission_id, "the photos are on drive E: now", still_wanted=lambda: True)
@@ -1898,7 +1900,8 @@ async def test_a_sentence_said_after_a_stop_does_not_go_down_with_what_the_stop_
         agents.tell(first.commission_id, "the photos are on drive E: now", still_wanted=lambda: True)
     )
     await asyncio.sleep(0.05)
-    assert not later.done() and first.commission_id not in agents._notes
+    # (It is not on record as to be said yet: that would go down with the other.)
+    assert not later.done() and untold(agents, first.commission_id) == ["look on drive D:"]
     go_on.set()
     assert await telling is False
     # It waited for the other to be out of the way, and took the commission up by itself.
@@ -1958,7 +1961,7 @@ async def test_a_sentence_said_after_a_stop_is_not_added_to_a_commission_the_sto
             agents.tell(first.commission_id, "the photos are on drive E: now", still_wanted=lambda: True)
         )
         await asyncio.sleep(0.05)
-        assert not later.done() and first.commission_id not in agents._notes
+        assert not later.done() and untold(agents, first.commission_id) == ["look on drive D:"]
         go_on.set()
         assert await telling is False
         # The commission was stopped: nothing took the sentence, and that is what is said of it.
@@ -1967,7 +1970,7 @@ async def test_a_sentence_said_after_a_stop_is_not_added_to_a_commission_the_sto
         host.ledger.transition = moving
     await agents.settle()
     assert (await host.ledger.get(first.commission_id)).status == "cancelled"
-    assert agents.queued == [] and first.commission_id not in agents._notes and agents._under_way == {}
+    assert agents.queued == [] and untold(agents, first.commission_id) == [] and agents._under_way == {}
     release.set()
     await wait_status(host, other.id, "done")
 
@@ -2033,8 +2036,8 @@ async def test_a_stop_that_lands_as_a_commission_taken_up_again_is_set_working_s
     await _let_go(host)
     assert agents.running == [] and agents.queued == []
     # Nothing said is kept for it: the session's end saw to that, as after any stop.
-    kept = (agents._notes, agents._carried, agents._resume, agents._under_way)
-    assert all(first.commission_id not in where for where in kept)
+    assert untold(agents, first.commission_id) == [] and first.commission_id not in agents._again
+    assert first.commission_id not in agents._under_way
 
 
 @pytest.mark.parametrize("lands", ["as the ledger is read", "as it is queued"])
@@ -2063,7 +2066,7 @@ async def test_a_commission_waiting_for_a_place_to_be_taken_up_again_is_not_queu
     await wait_status(host, other.id, "working")
     wanted = {"yes": True}
     # Said earlier, and not yet in its session.
-    agents._carried[first.commission_id] = ["look in the attic folder"]
+    await to_be_said(agents, first.commission_id, "look in the attic folder")
     known, moving = agents._know_session, host.ledger.transition
 
     async def stopped_as_it_is_read(commission_id: str) -> bool:
@@ -2092,14 +2095,13 @@ async def test_a_commission_waiting_for_a_place_to_be_taken_up_again_is_not_queu
     if lands == "as the ledger is read":
         # Nothing of it was touched yet: it stays as it was, with what was kept for it.
         assert after == "failed"
-        assert agents._carried[first.commission_id] == ["look in the attic folder"]
+        assert untold(agents, first.commission_id) == ["look in the attic folder"]
     else:
         # Queued behind the stop's back, it would wait for a place with nothing to end it: it
         # is stopped as the stop would have stopped it, and nothing is kept for it.
         assert after == "cancelled"
-        assert first.commission_id not in agents._carried
-    assert agents.queued == [] and first.commission_id not in agents._resume
-    assert first.commission_id not in agents._notes
+        assert untold(agents, first.commission_id) == []
+    assert agents.queued == [] and first.commission_id not in agents._again
 
     # The place that comes free starts nothing of it.
     release.set()
@@ -2230,7 +2232,7 @@ async def test_the_files_of_a_session_whose_commission_waits_for_an_answer_witho
     await wait_until(
         lambda: host.task_agents._sessions[receipt.commission_id].run_ended, what="the asking run ending"
     )
-    await host.task_agents._runtime.close(receipt.commission_id)
+    await host.task_agents._builtin_runtime.close(receipt.commission_id)
     await _released(host, receipt.commission_id)
 
     # Nothing of it is in a runtime or waits for a place: that it holds the session is all
@@ -2379,7 +2381,7 @@ def test_apply_role_placeholders_expands_ui_notice_leaves() -> None:
             }
         ],
     }
-    expanded = _apply_role_placeholders_to_ui_notice(raw, lanlan_name="Lan", master_name="Alice")
+    expanded = _apply_role_placeholders_to_ui_notice(raw, character_name="Lan", master_name="Alice")
     assert expanded["prefix_text"] == "Done for Alice by Lan."
     part = expanded["parts"][0]
     assert part["key"] == "agent.hudNotice.treeLanded.pendingKept"

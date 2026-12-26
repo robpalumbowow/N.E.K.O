@@ -6902,9 +6902,9 @@ def test_timeindexed_engine_init_failure_disposes_engine_and_clears_temp_cache(m
         monkeypatch.setattr("memory.timeindex.create_engine", lambda _connection_string: created_engine)
 
         manager = TimeIndexedMemory(recent_history_manager=None)
-        monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _lanlan_name: None)
+        monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _character_name: None)
 
-        def _explode_after_cache(_engine, _connection_string, _lanlan_name):
+        def _explode_after_cache(_engine, _connection_string, _character_name):
             SQLChatMessageHistory._engine_cache[_connection_string] = cached_engine
             raise RuntimeError("force init failure")
 
@@ -6948,16 +6948,16 @@ def test_timeindexed_readonly_open_still_runs_writable_bootstrap_on_first_write(
     monkeypatch.setattr("memory.timeindex.create_engine", lambda _connection_string: created_engines.pop(0))
 
     manager = TimeIndexedMemory(recent_history_manager=None)
-    monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _lanlan_name: None)
+    monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _character_name: None)
     monkeypatch.setattr(
         manager,
         "_ensure_tables_exist_with",
-        lambda _engine, _connection_string, _lanlan_name: ensure_calls.append((_lanlan_name, _engine)),
+        lambda _engine, _connection_string, _character_name: ensure_calls.append((_character_name, _engine)),
     )
     monkeypatch.setattr(
         manager,
         "_check_and_migrate_schema",
-        lambda _engine, _lanlan_name: migrate_calls.append((_lanlan_name, _engine)),
+        lambda _engine, _character_name: migrate_calls.append((_character_name, _engine)),
     )
 
     assert manager._ensure_engine_exists("测试角色", db_path=str(db_path), readonly=True) is True
@@ -7026,16 +7026,16 @@ def test_timeindexed_dispose_and_rebuild_when_memory_dir_drifts(monkeypatch, tmp
     )
 
     manager = TimeIndexedMemory(recent_history_manager=None)
-    monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _lanlan_name: None)
+    monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _character_name: None)
     monkeypatch.setattr(
         manager,
         "_ensure_tables_exist_with",
-        lambda _engine, _connection_string, _lanlan_name: ensure_calls.append((_lanlan_name, _engine)),
+        lambda _engine, _connection_string, _character_name: ensure_calls.append((_character_name, _engine)),
     )
     monkeypatch.setattr(
         manager,
         "_check_and_migrate_schema",
-        lambda _engine, _lanlan_name: migrate_calls.append((_lanlan_name, _engine)),
+        lambda _engine, _character_name: migrate_calls.append((_character_name, _engine)),
     )
 
     # First initialization resolves old_db_path through time_store and caches the engine.
@@ -7092,16 +7092,16 @@ def test_timeindexed_short_circuits_when_memory_dir_unchanged(monkeypatch, tmp_p
     monkeypatch.setattr("memory.timeindex.create_engine", _fake_create_engine)
 
     manager = TimeIndexedMemory(recent_history_manager=None)
-    monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _lanlan_name: None)
+    monkeypatch.setattr(manager, "_assert_timeindex_writable", lambda _character_name: None)
     monkeypatch.setattr(
         manager,
         "_ensure_tables_exist_with",
-        lambda _engine, _connection_string, _lanlan_name: ensure_calls.append(_lanlan_name),
+        lambda _engine, _connection_string, _character_name: ensure_calls.append(_character_name),
     )
     monkeypatch.setattr(
         manager,
         "_check_and_migrate_schema",
-        lambda _engine, _lanlan_name: migrate_calls.append(_lanlan_name),
+        lambda _engine, _character_name: migrate_calls.append(_character_name),
     )
 
     assert manager._ensure_engine_exists("测试角色") is True
@@ -8138,15 +8138,16 @@ async def test_a_stale_flush_cannot_overwrite_what_the_rollback_just_restored(
 
         flushed = []
 
-        def _save_characters(_characters, **_kwargs):
+        def _clean_up(_records):
             # Inside the await, after the restore and before the lifecycle
             # calls -- exactly where a detached flush lands.
             store._flush_snapshot(*staged)
             flushed.append(True)
 
         with (
-            patch.object(cm, "save_characters", _save_characters),
+            patch.object(cm, "save_characters", lambda _characters, **_kwargs: None),
             patch.object(crud, "_restore_snapshot_paths", _restore),
+            patch.object(crud, "_remove_snapshot_additions", _clean_up),
             patch.object(
                 crud, "get_initialize_character_data", return_value=AsyncMock()
             ),

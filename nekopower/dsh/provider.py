@@ -55,6 +55,15 @@ CAPABILITIES = RuntimeCapabilities(
     per_session_model=False,
     compaction_is_activity=True,
     native_actions=NativeActions("dsh_native", "dsh-stock", _gated_tools),
+    native_tools=True,
+    redirect=False,
+    ephemeral_ask=False,
+    steer_mid_turn=False,
+    host_compacts=False,
+    images=False,
+    # Its guard plugin has every tool ask first.
+    asks_before="every_tool",
+    model_route="forwarded",
 )
 
 
@@ -68,6 +77,8 @@ class DshDriver:
     """The installation belongs to the host. Runtime instances belong to Runtimes."""
 
     name = RUNTIME_DSH
+    # What a page calls it, as its maker writes it (the same as ``frontend/plugin-manager/src/agency/kinds.ts``).
+    display = "DeepSeek Harness"
     capabilities = CAPABILITIES
 
     def __init__(
@@ -92,9 +103,6 @@ class DshDriver:
 
     def installed(self) -> bool:
         return self.installation.installed()
-
-    def wanted(self) -> bool:
-        return self.installation.wanted()
 
     def unsupported_reason(self, model: Any) -> str | None:
         from .forward import unsupported_reason
@@ -154,9 +162,6 @@ class DshDriver:
 
     async def uninstall(self, stop: StopRuntime, *, purge: bool = False) -> None:
         await self._while_stopped(stop, lambda: self.installation.uninstall(purge=purge))
-
-    async def set_preference(self, preference: str) -> None:
-        await asyncio.to_thread(self.installation.set_preference, preference)
 
     async def plugins(self, runtime: Any) -> dict[str, Any]:
         running = list(runtime.running_plugins) if runtime is not None else []

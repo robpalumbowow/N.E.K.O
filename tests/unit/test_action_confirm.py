@@ -21,7 +21,7 @@ async def roles(monkeypatch):
     managers = {}
     for name in ("A", "B"):
         managers[name] = manager = SimpleNamespace(
-            lanlan_name=name, lanlan_basic_config={name: {"_reserved": {"character_uid": name.lower() * 32}}},
+            lanlan_name=name, character_basic_config={name: {"_reserved": {"character_uid": name.lower() * 32}}},
             session=object(), websocket=AsyncMock(query_params={"pid": "page-a"}, _neko_action_scope=f"scope-{name}"),
             user_language="en",
             apply=AsyncMock(return_value=True), target_revision=1,
@@ -286,3 +286,9 @@ async def test_failed_initial_delivery_allows_only_current_local_instructions(ro
     assert not await _waiting()
     a.apply.assert_not_awaited()
     assert fallback.await_count == int(current)
+
+
+async def test_ordinary_questions_still_require_a_short_prompt(roles):
+    owner = roles["A"]._role_runtime
+    assert not action_confirm.offer(owner, "a" * 513, roles["A"].apply, current=lambda: True)
+    assert not action_confirm.pending(owner)

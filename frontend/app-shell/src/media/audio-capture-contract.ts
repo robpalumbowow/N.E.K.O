@@ -138,7 +138,7 @@ interface CaptureState {
     speakerMuted: boolean;
     spatialAudioEnabled: boolean;
     gameRouteGameType: string;
-    gameRouteLanlanName: string;
+    gameRouteCharacterName: string;
     gameRouteSessionId: string;
     gameRouteInstanceId: string;
     gameVoiceSttGameType: string;
@@ -177,7 +177,6 @@ export interface MicSubwindow extends HTMLDivElement {
     _nekoMicHoverBridgeWired?: boolean;
     _nekoOnExplicitOpen?(): void;
     _nekoIsAwaitingExplicitOpen?(): boolean;
-    _nekoMicSubwindowHeaderActions: HTMLDivElement;
     _nekoMicSubwindowBody: HTMLDivElement;
     _popupElement?: HTMLElement;
     _originalMaxHeight?: string;

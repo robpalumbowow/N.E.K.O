@@ -27,9 +27,10 @@ from config import (
     PROACTIVE_PHASE2_OUTPUT_MAX_TOKENS as PHASE2_OUTPUT_MAX_TOKENS,
 )
 from config.prompts.prompts_activity import BREAK_REMINDER_REGEN_INSTRUCTION
-from config.prompts.prompts_proactive import BEGIN_GENERATE
+from config.prompts.prompts_proactive import BEGIN_GENERATE, PROACTIVE_PHASE2_NO_TOOLS_REMINDER
 from config.prompts.prompts_sys import _loc
 from main_logic.proactive_chat.attention import DispatchSkipped, FirstOutputGuard, ProactiveDispatch
+from main_logic.proactive_chat.generation import _writes_out_tool_call
 from main_logic.proactive_chat.state import (
     _proactive_feed_rejected_for_takeover,
     _release_proactive_turn,
@@ -122,14 +123,14 @@ def _break_reminder_silence_since(mgr) -> float | None:
 def _score_unanswered_break_reminder(
     *,
     corpus,
-    lanlan_name: str,
+    character_name: str,
     text: str,
     mgr,
 ):
     """Best-effort long-window score for a direct break-reminder draft."""
     try:
         return corpus.score_unanswered_proactive_draft(
-            lanlan_name,
+            character_name,
             text,
             silence_since=_break_reminder_silence_since(mgr),
         )
@@ -162,10 +163,7 @@ def _render_work_break_prompt(
         WORK_BREAK_SEED_HINTS,
     )
 
-    template = WORK_BREAK_REMINDER_PROMPT.get(
-        lang,
-        WORK_BREAK_REMINDER_PROMPT.get("en", WORK_BREAK_REMINDER_PROMPT["zh"]),
-    )
+    template = _loc(WORK_BREAK_REMINDER_PROMPT, lang)
     seeds = WORK_BREAK_SEED_HINTS.get(
         lang,
         WORK_BREAK_SEED_HINTS.get("en", WORK_BREAK_SEED_HINTS["zh"]),
@@ -270,7 +268,7 @@ def _render_work_break_game_invite_prompt(
 
 async def _deliver_break_reminder_via_llm(
     *,
-    lanlan_name: str,
+    character_name: str,
     mgr,
     config_manager,
     system_prompt: str,
@@ -313,13 +311,13 @@ async def _deliver_break_reminder_via_llm(
         if not chat_model or (not chat_api_key and chat_provider_type != 'chatgpt'):
             logger.warning(
                 "[%s] break reminder skipped: conversation model misconfigured",
-                lanlan_name,
+                character_name,
             )
             return BreakReminderDeliveryResult()
     except Exception as cfg_err:
         logger.warning(
             "[%s] break reminder skipped: model config fetch failed: %s",
-            lanlan_name,
+            character_name,
             cfg_err,
         )
         return BreakReminderDeliveryResult()
@@ -348,7 +346,7 @@ async def _deliver_break_reminder_via_llm(
         )
 
     try:
-        await get_anti_repeat_corpus().apreload(lanlan_name)
+        await get_anti_repeat_corpus().apreload(character_name)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("[AntiRepeat] break-reminder preload skipped: %s", exc)
 
@@ -359,10 +357,9 @@ async def _deliver_break_reminder_via_llm(
     if _round_retired():
         return BreakReminderDeliveryResult()
 
-    # Minimal HumanMessage — just ask the model to begin. The localized
-    # ``BEGIN_GENERATE`` matches what normal Phase 2 uses, so the model
-    # interprets the cue identically.
-    begin_text = _loc(BEGIN_GENERATE, lang)
+    # Minimal HumanMessage — no tools this round, begin. Both lines match what
+    # normal Phase 2 uses, so the model interprets the cue identically.
+    begin_text = f"{_loc(PROACTIVE_PHASE2_NO_TOOLS_REMINDER, lang)}\n\n{_loc(BEGIN_GENERATE, lang)}"
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=begin_text),
@@ -434,7 +431,7 @@ async def _deliver_break_reminder_via_llm(
     except (asyncio.TimeoutError, Exception) as exc:
         logger.warning(
             "[%s] break reminder LLM stream failed (channel=%s): %s: %s",
-            lanlan_name,
+            character_name,
             channel,
             type(exc).__name__,
             exc,
@@ -443,7 +440,7 @@ async def _deliver_break_reminder_via_llm(
 
     if _round_retired():
         return BreakReminderDeliveryResult()
-    if aborted or not full_text.strip():
+    if aborted or not full_text.strip() or _writes_out_tool_call(full_text):
         await _release_proactive_turn(mgr, proactive_sid)
         return BreakReminderDeliveryResult()
 
@@ -455,7 +452,7 @@ async def _deliver_break_reminder_via_llm(
     ):
         logger.info(
             "[%s] break reminder abandoned after user interaction during generation",
-            lanlan_name,
+            character_name,
         )
         await _release_proactive_turn(mgr, proactive_sid)
         return BreakReminderDeliveryResult()
@@ -469,7 +466,7 @@ async def _deliver_break_reminder_via_llm(
     if anti_repeat_corpus is not None:
         unanswered_repeat_signal = _score_unanswered_break_reminder(
             corpus=anti_repeat_corpus,
-            lanlan_name=lanlan_name,
+            character_name=character_name,
             text=text,
             mgr=mgr,
         )
@@ -491,7 +488,7 @@ async def _deliver_break_reminder_via_llm(
             # draft's phrase instead, or the per-candidate handling record points
             # at a fragment that had nothing to do with the block.
             record_anti_repeat_decision(
-                lanlan_name,
+                character_name,
                 AntiRepeatDecision(
                     source="break_reminder",
                     reasons=("unanswered_repeat",),
@@ -542,7 +539,7 @@ async def _deliver_break_reminder_via_llm(
         except Exception as exc:
             logger.warning(
                 "[%s] break reminder regen failed (channel=%s): %s",
-                lanlan_name,
+                character_name,
                 channel,
                 exc,
             )
@@ -558,7 +555,7 @@ async def _deliver_break_reminder_via_llm(
             record_break_repeat_effect("abandoned_user_interaction")
             logger.info(
                 "[%s] break reminder abandoned after user interaction during regen",
-                lanlan_name,
+                character_name,
             )
             await _release_proactive_turn(mgr, proactive_sid)
             return BreakReminderDeliveryResult()
@@ -567,14 +564,14 @@ async def _deliver_break_reminder_via_llm(
             record_break_repeat_effect("break_reminder_suppressed")
             await _release_proactive_turn(mgr, proactive_sid)
             return BreakReminderDeliveryResult(repeat_suppressed=True)
-        if not cleaned or count_tokens(cleaned) > PHASE2_OUTPUT_MAX_TOKENS:
+        if not cleaned or count_tokens(cleaned) > PHASE2_OUTPUT_MAX_TOKENS or _writes_out_tool_call(cleaned):
             record_break_repeat_effect("regen_failed")
             await _release_proactive_turn(mgr, proactive_sid)
             return BreakReminderDeliveryResult()
 
         regen_signal = _score_unanswered_break_reminder(
             corpus=anti_repeat_corpus,
-            lanlan_name=lanlan_name,
+            character_name=character_name,
             text=cleaned,
             mgr=mgr,
         )
@@ -589,7 +586,7 @@ async def _deliver_break_reminder_via_llm(
             )
             logger.info(
                 "[%s] break reminder regen still repeats unanswered content; drop",
-                lanlan_name,
+                character_name,
             )
             await _release_proactive_turn(mgr, proactive_sid)
             return BreakReminderDeliveryResult(repeat_suppressed=True)
@@ -617,7 +614,7 @@ async def _deliver_break_reminder_via_llm(
     except Exception as exc:
         logger.warning(
             "[%s] break reminder TTS feed failed (channel=%s): %s: %s",
-            lanlan_name,
+            character_name,
             channel,
             type(exc).__name__,
             exc,
@@ -633,14 +630,14 @@ async def _deliver_break_reminder_via_llm(
     ):
         logger.info(
             "[%s] break reminder TTS dropped after user interaction or takeover",
-            lanlan_name,
+            character_name,
         )
         await _release_proactive_turn(mgr, proactive_sid)
         return BreakReminderDeliveryResult()
     if tts_accepted is False:
         logger.warning(
             "[%s] break reminder TTS enqueue failed; committing text without audio",
-            lanlan_name,
+            character_name,
         )
     if _round_retired():
         return BreakReminderDeliveryResult()
@@ -661,8 +658,8 @@ async def _deliver_break_reminder_via_llm(
 
     if dispatch is not None:
         dispatch.delivered()
-    _record_proactive_chat(lanlan_name, text, channel=channel)
-    print(f"[{lanlan_name}] break reminder delivered (channel={channel}): {text[:80]}…")
+    _record_proactive_chat(character_name, text, channel=channel)
+    print(f"[{character_name}] break reminder delivered (channel={channel}): {text[:80]}…")
     return BreakReminderDeliveryResult(
         delivered_text=text,
         proactive_sid=proactive_sid,

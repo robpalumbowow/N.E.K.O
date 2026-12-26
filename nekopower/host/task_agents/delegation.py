@@ -31,7 +31,7 @@ from nekopower.host import task_agents as _task_agents_facade
 from nekopower.host.ledger import Commission, Session
 from nekopower.host.paths import DEFAULT_PROJECT
 from nekopower.host.permissions import OPEN_SESSION, PermissionDecision
-from nekopower.runtime_drivers import RUNTIME_BUILTIN, TranscriptReason, legacy_transcript_reason
+from nekopower.runtime_drivers import TranscriptReason, legacy_transcript_reason
 from .lifecycle import ActiveSetFence
 from .types import (
     logger,
@@ -40,11 +40,11 @@ from .types import (
     _SHUT_DOWN_REASON,
     _STILL_WORKING,
     _Session,
-    _Found,
     _WorkdirHold,
     _has_transcript,
     _has_files,
 )
+from .untold import wakes_taken_back
 
 
 class DelegationMixin:
@@ -965,9 +965,10 @@ class DelegationMixin:
         if not taken and not self._closed:
             # Neither started nor queued. Where it is left as it was (not wanted any more by the
             # time it was placed), whoever hands it over says what became of it: that is this,
-            # the second time. (One that failed or was stopped on the way is over already.)
+            # the second time. (One that failed or was stopped on the way is over already, or that
+            # is owed, with why.)
             left = await self._ledger.get(commission_id)
-            if left is not None and left.status == "queued":
+            if left is not None and left.status == "queued" and (commission_id, "failed") not in self._rows_owed:
                 await self._fail(commission_id, "it was not wanted any more by the time it was placed", said="start")
 
     async def _cb_hand_over(self, session_id: str, payload: dict[str, Any], *, ahead: bool = False) -> dict[str, Any]:
@@ -1150,7 +1151,6 @@ class DelegationMixin:
             # With whether a member made for it was made as one that changes files, which
             # the user was asked about then: None for a member that was there.
             live.handing_over = (target.id, target.name, brief, target.preset, made, changes if made else None)
-            self._said_while_handed[commission_id] = []
             done = texts.HAND_OVER_DONE if leads else texts.HAND_OVER_DONE_BY_MEMBER
             return {"message": done.format(name=target.name)}
 
@@ -1211,7 +1211,6 @@ class DelegationMixin:
                 logger.warning("closing a leader's session to hand its commission over failed again", exc_info=True)
         if self._sessions.get(commission_id) is session and not session.closing and not self._closed:
             session.handing_over = None
-            self._said_while_handed.pop(commission_id, None)
             await self._fail(commission_id, "the lead's session could not be closed to hand it over", said="run")
             self._discard(commission_id)
 
@@ -1240,9 +1239,10 @@ class DelegationMixin:
         session as the commission's from here on, and which leader handed
         it over (the leader is told what came of it with the next
         commission that opens in it, ``Families.leader_notes``). The
-        commission is queued for that session (``_wake_working``) with
-        the leader's brief, framed as no word of the user's; the
-        commission itself is what opens it there.
+        commission is queued for that session, which is told the leader's
+        brief, framed as no word of the user's, and then what was said to
+        the commission and the leader did not take; the commission itself is
+        what opens it there.
         """
         import secrets
 
@@ -1252,14 +1252,12 @@ class DelegationMixin:
         commission_id, leader_id = session.commission_id, session.session_id
         assert session.handing_over is not None
         to, name, brief, preset, made, changes = session.handing_over
-        said_meanwhile = self._said_while_handed.setdefault(commission_id, [])
         candidates = self._candidates.get(commission_id)
         excerpt = self._excerpts.get(commission_id)
         # What was sent to the leader's session and not seen taken goes back
         # with it, as when any session goes (``_release``): it is pending
         # again, for the leader.
-        back = [wake for wakes in session.handed.values() for wake in wakes]
-        session.handed = {}
+        back = wakes_taken_back(session)
         self._discard(commission_id)
         if self._held_by.get(leader_id) == commission_id:
             # Let go of here: the commission is not over, and the look at
@@ -1272,7 +1270,6 @@ class DelegationMixin:
             # goes to holds nothing to tell what it refers to.
             self._excerpts[commission_id] = excerpt
         if self._closed:
-            self._said_while_handed.pop(commission_id, None)
             return
         try:
             if back:
@@ -1287,32 +1284,22 @@ class DelegationMixin:
                 lambda: self._ledger.get(commission_id), what="for a commission a leader hands over"
             )
             if stands is not None and stands.status == "working":
-                await self._ledger.update(commission_id, session_id=to, handed_by=leader_id)
+                nonce = secrets.token_hex(8)
+                if not await self._moved_to(
+                    commission_id, to, frame(texts.TASK_AGENT_HANDED_OVER.format(nonce=nonce), brief, nonce),
+                    # (What the leader wrote it wrote knowing what the commission had read.)
+                    out_of=str(stands.session_id), tainted=commission_id in self._tainted_commissions, handed_by=leader_id,
+                ):
+                    # Done or stopped since that look.
+                    return
                 if made:
                     # How the member was made, on record before it starts: for where it starts
                     # with other tools than it had then.
                     await self._ledger.append_event(
                         commission_id, "member_made", {"session": to, "changes_files": bool(changes)}
                     )
-                self._session_of[commission_id] = to
                 await self._note_writer(to)
-                nonce = secrets.token_hex(8)
-                message = _Found(frame(texts.TASK_AGENT_HANDED_OVER.format(nonce=nonce), brief, nonce))
-                if await self._wake_working(
-                    commission_id, message, reason="handed over by the lead of its project", handed=True
-                ):
-                    while said_meanwhile:
-                        # What the user said to it meanwhile, in the user's own words, after the brief:
-                        # at once, with nothing awaited between, so that it goes along with the brief
-                        # before the commission starts in the other task agent. (Whatever is said from
-                        # here on finds it queued, and goes along with it.)
-                        await self._wake_working(
-                            commission_id, said_meanwhile.pop(0), reason="said while it was handed over", handed=True
-                        )
-                    # Nothing more is kept here from this moment, with nothing awaited since the last
-                    # look: what is said while the record below is written finds the commission
-                    # queued, or at work in the other task agent, and is said to it there (``tell``).
-                    self._said_while_handed.pop(commission_id, None)
+                if await self._queue_again(commission_id, "handed over by the lead of its project"):
                     try:
                         # On record once it waits for the other task agent: one whose leader could
                         # not be closed, or that could not be queued, was not handed over.
@@ -1333,16 +1320,6 @@ class DelegationMixin:
                 commission_id, f"it could not be handed over to a member of its project: {exc}", said="run", detail=str(exc)
             )
         finally:
-            unsaid = self._said_while_handed.pop(commission_id, None)
-            if unsaid:
-                # Not handed over after all (stopped meanwhile, or it could not be queued): what was
-                # said to it meanwhile reaches nobody. (What the user said is on record with it,
-                # ``told``; what a task agent it started handed back is with that one's commission.)
-                logger.warning(
-                    "commission %s was not handed over; %d thing(s) said or handed to it meanwhile were not passed on",
-                    commission_id,
-                    len(unsaid),
-                )
             # The leader is free: what waits for it goes on.
             if self._queue and len(self._sessions) < self.limit and not self._closed:
                 self._spawn(self._start_next())
@@ -1363,6 +1340,11 @@ class DelegationMixin:
         is_fork = payload.get("fork") is True
         preset = None if is_fork else await self._preset_wanted(parent, payload.get("preset"))
         place = await self._ledger.get_session(parent.session_id) if parent.session_id else None
+        runtime = payload.get("runtime")
+        if runtime is not None:
+            if is_fork:
+                raise RuntimeError("fork=true copies this session, which stays in its runtime: name no runtime with it")
+            await self._runtime_wanted(parent, place, str(runtime).strip(), preset)
         if payload.get("plan_active") is True and not is_fork:
             if place is None:
                 raise RuntimeError("plan mode is active: cannot verify read-only subagent preset")
@@ -1421,6 +1403,12 @@ class DelegationMixin:
                 preset=preset,
                 workdir=workdir,
                 session_id_override=fork_session_id,
+                runtime=str(runtime).strip() if runtime is not None else None,
+                tool_call_id=(
+                    str(payload["tool_call_id"]).strip()
+                    if isinstance(payload.get("tool_call_id"), str) and payload["tool_call_id"].strip()
+                    else None
+                ),
             )
         except BaseException:
             if fork_copy is not None:
@@ -1442,14 +1430,21 @@ class DelegationMixin:
         workdir: str | None,
         chosen: dict[str, Any] | None = None,
         session_id_override: str | None = None,
+        runtime: str | None = None,
+        tool_call_id: str | None = None,
     ) -> tuple[str, Commission]:
         """File and start a task agent for a commission (``subagent``, ``start_team``); returns its name and its commission.
 
         ``chosen`` is what goes on record with it beside its preset: for
         one of a leader's team, that it is one, where it works
         (``seat``) and whether what it changes is checked before it
-        lands. Raises when the parent was stopped meanwhile, or no place
-        is free for it.
+        lands. ``runtime`` is the runtime it is asked to run in by name
+        (``_runtime_wanted``); without one it runs where the one that
+        starts it does. Raises when the parent was stopped meanwhile, no
+        place is free for it, or the runtime it was asked to run in, by
+        name here or by its preset, does not take it. ``tool_call_id`` is
+        the call it was started by, where one call starts one (it goes on
+        record with it: the journal puts it on that call).
         """
         session_id = parent.id
         async with self._naming_members:
@@ -1470,6 +1465,8 @@ class DelegationMixin:
             said: dict[str, Any] = dict(chosen or {})
             if preset is not None:
                 said["preset"] = preset
+            if runtime is not None:
+                said["runtime"] = runtime
             child, _created = await self._ledger.create(
                 lanlan_name=parent.lanlan_name,
                 title=str(description or name),
@@ -1496,13 +1493,37 @@ class DelegationMixin:
         started = {"name": name, "commission_id": child.id}
         if preset is not None:
             started["preset"] = preset
+        if runtime is not None:
+            started["runtime"] = runtime
+        if tool_call_id:
+            started["tool_call_id"] = tool_call_id
         await self._ledger.append_event(parent.id, "subagent_started", started)
         # It starts now or not at all (see ``_NO_PLACE_REASON``); the parent
         # is told so and can do that part itself. Its result comes back to the
         # parent as a message.
-        if not await self.submit(child, candidate_plugin_ids=self._candidates.get(parent.id, ()), wait=False):
-            raise RuntimeError(f"{_NO_PLACE_REASON}; do this part yourself")
+        self._starts_awaited[child.id] = ""
+        try:
+            if not await self.submit(child, candidate_plugin_ids=self._candidates.get(parent.id, ()), wait=False):
+                raise RuntimeError(f"{_NO_PLACE_REASON}; do this part yourself")
+            refused = self._starts_awaited[child.id]
+        finally:
+            del self._starts_awaited[child.id]
+        if refused:
+            raise RuntimeError(f"no task agent was started: {refused}")
         return name, child
+
+    async def _runtime_wanted(
+        self, parent: Commission, place: Session | None, name: str, preset: str | None, *, partner: bool = False
+    ) -> None:
+        """Raise unless a task agent can be started in the runtime of that name (``runtime_refusal``)."""
+        from nekopower.host.ledger import PRESET_OF_KIND
+        from nekopower.host.runtimes import RUNTIME_REFUSALS
+
+        refused = await self.runtime_refusal(
+            name, preset=preset or PRESET_OF_KIND["child"], project=parent.project, starter=place, partner=partner
+        )
+        if refused is not None:
+            raise RuntimeError(f"no task agent can be started in {name!r}: {RUNTIME_REFUSALS[refused]}")
 
     async def _leader_starts_readers(self, leader: Session, preset: str | None) -> None:
         """Raise unless the task agent a leader starts is of a preset that changes no file.
@@ -1567,7 +1588,7 @@ class DelegationMixin:
         Local history takes priority for reading, including after fallback.
         Older untagged sessions can still carry the shipped receipt.
         """
-        if not session.runtime or session.runtime == RUNTIME_BUILTIN:
+        if not self._runtimes.capabilities(session.runtime).owns_transcript:
             return legacy_transcript_reason(directory)
         owner = self._runtimes.session_owner(session, directory, _task_agents_facade._begun_in)
         return self._runtimes.capabilities(owner).transcript_reason if owner else None
@@ -1592,10 +1613,14 @@ class DelegationMixin:
             self._drop_idle_timer(session_id)
         return True
 
-    def _in_use_excluding_clearing(self, session_id: str) -> bool:
-        """Whether anything other than a ``hold_files`` clearing lock currently uses ``session_id``."""
+    def _in_use_excluding_clearing(self, session_id: str, *, except_hold_of: str | None = None) -> bool:
+        """Whether anything other than a ``hold_files`` clearing lock currently uses ``session_id``.
+
+        ``except_hold_of``: see ``_in_use``.
+        """
+        holder = self._held_by.get(session_id)
         if (
-            session_id in self._held_by
+            (holder is not None and holder != except_hold_of)
             or session_id in self._compacting
             or session_id in self._copying_from
             or session_id in self._dialogue_listeners
@@ -1605,15 +1630,19 @@ class DelegationMixin:
         in_hand = (*self._sessions, *self._queue, *self._taking_up, *self._requeueing)
         return any(self._session_of.get(commission_id) == session_id for commission_id in in_hand)
 
-    def _in_use(self, session_id: str) -> bool:
+    def _in_use(self, session_id: str, *, except_hold_of: str | None = None) -> bool:
         """Whether something is at work in a session or on its way into it, or the host has claimed it for itself.
 
         A commission holds it; its files are being removed; it is being
         summed up; a copy of it is being made (looked at again later);
         or a commission that is worked on in it has a place, waits for
         one, or is being taken up again.
+
+        ``except_hold_of`` is a commission whose hold alone does not count:
+        one that is over goes on holding its session until that is looked
+        at (``_settle_hold``), a moment later, and is not at work in it.
         """
-        return session_id in self._clearing or self._in_use_excluding_clearing(session_id)
+        return session_id in self._clearing or self._in_use_excluding_clearing(session_id, except_hold_of=except_hold_of)
 
     def _in_use_session_ids(self) -> set[str]:
         """Return every session id currently considered in use in memory."""
@@ -1951,7 +1980,6 @@ class DelegationMixin:
     async def _cb_subagent_interrupt(self, session_id: str, payload: dict[str, Any]) -> dict[str, Any] | None:
         from config.nekopower_settings import SUBAGENT_GRACEFUL_WIND_UP_REQUESTS
         from config.prompts.prompts_nekopower import SUBAGENT_GRACEFUL_WIND_UP_NOTICE
-        from nekopower.host.runtimes import RUNTIME_BUILTIN
 
         session_id = self._at_work_in(session_id)
         target = await self._member(session_id, str(payload.get("agent") or ""))
@@ -1963,19 +1991,18 @@ class DelegationMixin:
             and target_session is not None
             and target_session.ready
             and not target_session.closing
-            and target_session.runtime_name == RUNTIME_BUILTIN
+            and self._runtimes.live_capabilities(target_session.runtime_name).steer_mid_turn
             and target.id not in self._graceful_wind_up
         ):
             before_sent = target_session.sent
             if await self.tell(target.id, SUBAGENT_GRACEFUL_WIND_UP_NOTICE, human=False):
-                notice_num = target_session.sent
-                if notice_num > before_sent:
-                    target_session.wind_up_notice_num = notice_num
-                    self._graceful_wind_up[target.id] = (SUBAGENT_GRACEFUL_WIND_UP_REQUESTS, notice_num)
+                if target_session.sent > before_sent:
+                    target_session.wind_up_notice = target_session.given[-1]
+                    self._graceful_wind_up[target.id] = SUBAGENT_GRACEFUL_WIND_UP_REQUESTS
                     return {"graceful": True}
         self._graceful_wind_up.pop(target.id, None)
         if target_session is not None:
-            target_session.wind_up_notice_num = None
+            target_session.wind_up_notice = None
         await self._ledger.transition(target.id, "cancelled", reason="interrupted by another task agent")
         await self.abort(target.id)
         return None

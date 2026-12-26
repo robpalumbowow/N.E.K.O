@@ -39,6 +39,7 @@ interface StorageMigration extends RetainedCopies {
 }
 
 interface StorageFlags {
+    probe_failed?: boolean;
     selection_required?: boolean;
     recovery_required?: boolean;
     migration_pending?: boolean;
@@ -199,6 +200,7 @@ interface StorageState {
     completionNoticeStartupReleased: boolean;
     completionNoticeDeferredKey: string;
     completionView: CompletionView | null;
+    cleanupProblem: CleanupResult | null;
     externalMaintenanceNoticeKey: string;
     selectionIntroView: HTMLElement | null;
     selectionView: HTMLElement | null;
@@ -279,6 +281,7 @@ export function init(): void {
         completionNoticeStartupReleased: false,
         completionNoticeDeferredKey: '',
         completionView: null,
+        cleanupProblem: null,
         externalMaintenanceNoticeKey: '',
         selectionIntroView: null,
         selectionView: null,
@@ -903,8 +906,9 @@ export function init(): void {
             || (!!bootstrapPayload.migration_pending && !bootstrapPayload.recovery_required);
     }
 
-    async function fetchSystemStatus(): Promise<StorageStatus> {
+    async function fetchSystemStatus(signal?: AbortSignal): Promise<StorageStatus> {
         var response = await fetch('/api/system/status', {
+            signal: signal,
             cache: 'no-store',
             headers: {
                 'Accept': 'application/json'
@@ -915,7 +919,7 @@ export function init(): void {
         }
 
         var payload: StorageStatus = await response.json();
-        if (!payload || payload.ok !== true) {
+        if (!payload || payload.ok !== true || payload.probe_failed === true) {
             throw new Error(
                 translate('storage.systemStatusUnexpected', '存储启动状态接口返回了未识别的结果。')
             );
@@ -958,16 +962,28 @@ export function init(): void {
     }
 
     async function waitForSystemStatus() {
-        var lastError: unknown = null;
+        // One deadline covers startup replies, transport retries and stalled requests.
+        var controller = new AbortController();
+        var timer = window.setTimeout(function () { controller.abort(); }, 180000);
+        try {
+            return await pollSystemStatus(controller.signal);
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
 
-        for (var attempt = 0; attempt < 20; attempt += 1) {
+    async function pollSystemStatus(signal: AbortSignal) {
+        var failures = 0;
+        while (!signal.aborted) {
             try {
-                var payload = await fetchSystemStatus();
+                var payload = await fetchSystemStatus(signal);
                 if (payload.status !== 'starting') {
                     return payload;
                 }
-            } catch (error) {
-                lastError = error;
+                // A valid startup response is progress, not a transport failure.
+                failures = 0;
+            } catch {
+                if (signal.aborted || ++failures >= 20) break;
             }
 
             setLoadingCopy(
@@ -976,8 +992,7 @@ export function init(): void {
             );
             await sleep(250);
         }
-
-        throw lastError || new Error(
+        throw new Error(
             translate('storage.systemStatusUnavailable', '暂时无法确认本地服务状态，请重试。')
         );
     }
@@ -1581,6 +1596,7 @@ export function init(): void {
         pathList.appendChild(targetItem.item);
         pathList.appendChild(retainedItem.item);
         var skippedNote = createElement('p', 'storage-location-completion-skipped', '');
+        skippedNote.setAttribute('role', 'status');
         skippedNote.hidden = true;
 
         var actions = createElement('div', 'storage-location-actions storage-location-completion-actions');
@@ -1674,11 +1690,24 @@ export function init(): void {
         });
     }
 
+    // A dragged card is pinned by its top edge, so text added later grows it
+    // downwards. Pull it back up when that would push its buttons off screen.
+    function keepDraggedCardInWindow(card: HTMLElement) {
+        if (!card.style.top) return;
+        var rect = card.getBoundingClientRect();
+        var maxTop = Math.max(0, window.innerHeight - rect.height);
+        if (rect.top > maxTop) {
+            card.style.top = maxTop + 'px';
+        }
+    }
+
     function applyCompletionNotice(notice?: CompletionNotice | null) {
         state.completionNotice = notice && typeof notice === 'object' ? notice : null;
         var targetAccepted = state.completionNotice && state.completionNotice.accepted_existing_target === true;
         var copiesOnly = state.completionNotice && state.completionNotice.copiesOnly;
         if (!state.completionNotice || (!copiesOnly && (state.completionNotice.completed !== true || (!targetAccepted && !state.completionNotice.retained_root_exists)))) {
+            // The old directory it was about is gone or no longer offered.
+            state.cleanupProblem = null;
             if (state.completionView) {
                 state.completionView.card.hidden = true;
             }
@@ -1711,6 +1740,7 @@ export function init(): void {
             view.skipped.hidden = false;
             view.cleanupButton.hidden = true;
             view.card.hidden = false;
+            keepDraggedCardInWindow(view.card);
             return;
         }
         view.title.textContent = targetAccepted
@@ -1728,10 +1758,14 @@ export function init(): void {
         view.openRetainedButton.hidden = !state.completionNotice.retained_root_exists
             || !String(state.completionNotice.retained_root || '').trim();
         view.cleanupButton.hidden = targetAccepted || !state.completionNotice.cleanup_available;
-        var skippedText = withRetainedHobbyPaths(describeV1CatchUpSkipped(state.completionNotice), state.completionNotice);
+        var skippedText = [
+            state.cleanupProblem ? buildCleanupIncompleteMessage(state.cleanupProblem) : '',
+            withRetainedHobbyPaths(describeV1CatchUpSkipped(state.completionNotice), state.completionNotice)
+        ].filter(Boolean).join('\n');
         view.skipped.textContent = skippedText;
         view.skipped.hidden = !skippedText;
         view.card.hidden = false;
+        keepDraggedCardInWindow(view.card);
     }
 
     // Data an old (v1) migration left in the old directory that could not be
@@ -1863,16 +1897,24 @@ export function init(): void {
                 if (state.completionView) {
                     state.completionView.cleanupButton.disabled = false;
                 }
-                if (typeof window.showStatusToast === 'function') {
+                // The kept entries are listed in full, so this can be long. The card
+                // covers the status toast; show it in the card, where it stays. Keep the
+                // payload, not the text: a language switch builds the card again.
+                state.cleanupProblem = payload;
+                // Shown first: the refresh below has no timeout.
+                applyCompletionNotice(state.completionNotice);
+                await checkReadyStateCompletionNotice();
+                if ((!state.completionView || state.completionView.card.hidden)
+                    && typeof window.showStatusToast === 'function') {
                     window.showStatusToast(buildCleanupIncompleteMessage(payload), 8000);
                 }
-                await checkReadyStateCompletionNotice();
                 return;
             }
             if (!response.ok || !payload || payload.ok !== true) {
                 throw new Error(extractResponseError(payload, translate('storage.cleanupRetainedRootFailed', '清理旧数据目录失败，请稍后重试。')));
             }
 
+            state.cleanupProblem = null;
             applyCompletionNotice({ completed: false });
             if (typeof window.showStatusToast === 'function') {
                 window.showStatusToast(

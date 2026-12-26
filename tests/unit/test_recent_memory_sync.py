@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.chat_sync_writer_fixture import isolated_chat_sync_writer  # noqa: F401
+from tests.support.loop_waits import WaitBudget
 
 from memory.recent_sync import RecentMemoryAdapter
 from services.chat_sync.ledger import ChatDomain
@@ -193,7 +194,7 @@ def test_review_retained_text_keeps_sync_identity_and_send_time(tmp_path, monkey
     monkeypatch.setattr('memory.recent_sync.assert_cloudsave_writable', lambda *args, **kwargs: None)
     path = tmp_path / 'Role' / 'recent.json'
     path.parent.mkdir()
-    manager, name, _ = _make_manager(tmp_path, lanlan_name='Role', path=str(path))
+    manager, name, _ = _make_manager(tmp_path, character_name='Role', path=str(path))
     adapter = RecentMemoryAdapter(SimpleNamespace(memory_dir=tmp_path, project_memory_dir=tmp_path))
     original = [HumanMessage('ORDER_02', metadata={'recent_memory_id': 'a' * 32, 'recent_memory_time': '2000'}),
                 AIMessage('REPLY_02', metadata={'recent_memory_id': 'b' * 32, 'recent_memory_time': '2001'})]
@@ -218,7 +219,7 @@ def test_review_still_removes_empty_image_message(tmp_path, monkeypatch):
     monkeypatch.setattr('memory.recent_sync.assert_cloudsave_writable', lambda *args, **kwargs: None)
     path = tmp_path / 'Role' / 'recent.json'
     path.parent.mkdir()
-    manager, name, _ = _make_manager(tmp_path, lanlan_name='Role', path=str(path))
+    manager, name, _ = _make_manager(tmp_path, character_name='Role', path=str(path))
     original = [HumanMessage('', metadata={'recent_memory_id': 'a' * 32}),
                 AIMessage('reply', metadata={'recent_memory_id': 'b' * 32})]
     _write_disk(str(path), original)
@@ -250,7 +251,7 @@ def review_identity_case(tmp_path, monkeypatch):
     monkeypatch.setattr('memory.recent_sync.assert_cloudsave_writable', lambda *args, **kwargs: None)
     path = tmp_path / 'Role' / 'recent.json'
     path.parent.mkdir()
-    manager, name, _ = _make_manager(tmp_path, lanlan_name='Role', path=str(path))
+    manager, name, _ = _make_manager(tmp_path, character_name='Role', path=str(path))
     adapter = RecentMemoryAdapter(SimpleNamespace(memory_dir=tmp_path, project_memory_dir=tmp_path))
 
     def run(original, corrected, *, current=None, **kwargs):
@@ -701,7 +702,7 @@ async def test_summary_repair_survives_sync_projection_only(devices, tmp_path, m
         row("human", "same", recent_memory_id="a" * 32),
         row("ai", "retained"), row("human", "tail"), row("ai", "last"),
     ])
-    manager, name, _ = _make_manager(tmp_path, lanlan_name="Role", path=str(path))
+    manager, name, _ = _make_manager(tmp_path, character_name="Role", path=str(path))
     monkeypatch.setattr(runtime, "recent_history_manager", manager)
     monkeypatch.setattr(runtime, "_settle_locks", {})
     register = AsyncMock()
@@ -757,7 +758,7 @@ async def test_hot_swap_keeps_synced_dialogue_but_not_equal_live_cache_rows(devi
         row('human', 'same question', recent_memory_id='b' * 32),
         row('ai', 'same reply', recent_memory_id='c' * 32),
     ])
-    manager, name, _ = _make_manager(tmp_path, lanlan_name='Role', path=str(path))
+    manager, name, _ = _make_manager(tmp_path, character_name='Role', path=str(path))
     await manager.update_history([AIMessage('settled')], name, compress=False, boundary_id='renew-1')
     # The desktop's user line will acquire an ID when sync first reads it.
     await manager.update_history([
@@ -806,7 +807,7 @@ async def test_review_sync_keeps_existing_ids_and_times_without_touching_archive
     server = Server()
     await left[0].sync(DOMAIN, 'Role', server.request, commit)
     await right[0].sync(DOMAIN, 'Role', server.request, commit)
-    manager, name, path = _make_manager(tmp_path, lanlan_name='Role', path=str(left[1]))
+    manager, name, path = _make_manager(tmp_path, character_name='Role', path=str(left[1]))
     status, _, _ = manager._commit_review_locked(path, name, original,
         [HumanMessage('user-A'), AIMessage('edited reply-A')], source_indexes=[0, 1])
     assert status == 'patched'
@@ -973,8 +974,8 @@ Path(sys.argv[3]).touch()
         process = subprocess.Popen([sys.executable, '-c', child, str(path), str(ready), str(done)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         processes.append(process)
-        deadline = time.monotonic() + 5
-        while not ready.exists() and time.monotonic() < deadline:
+        budget = WaitBudget(5)
+        while not ready.exists() and not budget.spent():
             time.sleep(0.01)
         assert ready.exists(), 'separate writer did not start'
         time.sleep(0.15)

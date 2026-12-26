@@ -430,7 +430,7 @@ class ToolCallingMixin:
             return str(getattr(self, "current_speech_id", "") or "") != origin_turn_id
 
         raw_result = await self_settings_service.execute_tool_call(
-            lanlan_name=self.lanlan_name,
+            character_name=self.lanlan_name,
             lang=_lang,
             arguments=args_dict,
             raw_user_text=user_text or "",
@@ -770,7 +770,20 @@ class ToolCallingMixin:
         held = getattr(self, "_nekopower_renewal", None)
         if held is not None and held[0] == count:
             return held[1]
-        task = self._fire_task(self._renew_once_dropped())
+        session = getattr(self, "session", None)
+        if getattr(session, "_is_gemini_duplex", False) is True:
+            # The interaction's tools are immutable. Panel and card share
+            # one notice, without starting a second paid connection.
+            async def deferred():
+                if (self.session is session and self.is_active and self._nekopower_master_on()
+                        and getattr(self, "_nekopower_on_count", 0) == count
+                        and getattr(session, "waiting_for_voice_activation", False) is not True):
+                    await self.send_status('{"code":"GEMINI_DUPLEX_TOOLS_DEFERRED"}')
+                return False
+
+            task = self._fire_task(deferred())
+        else:
+            task = self._fire_task(self._renew_once_dropped())
         self._nekopower_renewal = (count, task)
         return task
 
@@ -1091,10 +1104,12 @@ class ToolCallingMixin:
         self._fire_task(self._sync_tools_to_active_session())
 
     async def _handle_public_knowledge_call(self, arguments: dict) -> str:
+        live = getattr(getattr(self, "session", None), "_is_openai_live", False) is True
         return await public_knowledge.query_public_knowledge(
             arguments,
             memory_server_port=self.memory_server_port,
             language=self.user_language,
+            max_tokens=public_knowledge.LIVE_REPLY_MAX_TOKENS if live else None,
         )
 
     async def _handle_recall_memory_call(self, arguments: dict) -> str:
@@ -1109,9 +1124,7 @@ class ToolCallingMixin:
           INFO persists to ``D:/Documents/N.E.K.O/logs/N.E.K.O_Main_<date>.log``
           and may be bundled and shipped out; raw memory text (containing user
           privacy) must not appear there.
-        - **DEBUG**: only here do the raw query / recalled id list / full args
-          land. DEBUG is hidden from the console by default and only goes to the
-          project-dir _debug_ file, never shipped out.
+        - **DEBUG**: never echo a transcript passed in by a voice lookup.
 
         Failure fallback: if HTTP dies at any stage → return "no relevant
         memories found" as an empty result, letting the model continue the
@@ -1139,7 +1152,6 @@ class ToolCallingMixin:
                 "→ empty query, no fetch",
                 self.lanlan_name, self.input_mode, session_kind, _lang,
             )
-            logger.debug("[recall_memory] empty-query args=%s", args_dict)
             return _loc(RECALL_MEMORY_TOOL_NO_RESULT, _lang)
 
         # POST to memory_server. Always forward query unchanged; do not clear it when time is present
@@ -1172,17 +1184,11 @@ class ToolCallingMixin:
                 timeout=RECALL_MEMORY_TOOL_TIMEOUT_SECONDS,
             )
             if not resp.is_success:
-                # WARNING logs include only status + body length (non-sensitive metadata); the raw body
-                # is a string returned across a process boundary and may include echoed query / error details
-                # or other contextual content, so log it at DEBUG under the privacy-tier policy established by PR #1384.
+                # The remote body may contain the transcript. Only log its length.
                 body_text = resp.text or ""
                 logger.warning(
                     "[recall_memory] memory_server returned status=%s body_len=%d",
                     resp.status_code, len(body_text),
-                )
-                logger.debug(
-                    "[recall_memory] non-success response body=%r",
-                    body_text[:500],
                 )
             else:
                 result_payload = resp.json()
@@ -1200,17 +1206,11 @@ class ToolCallingMixin:
 
         # INFO records only has_time (boolean), never the original time_arg — time_arg is raw user
         # input, and under the privacy-tier policy documented in this function's docstring (INFO may be packaged and sent externally)
-        # The raw text goes only to DEBUG below.
         logger.info(
             "[recall_memory] called by name=%s mode=%s session=%s lang=%s "
             "has_time=%s → hits=%d elapsed=%.0fms",
             self.lanlan_name, self.input_mode, session_kind, _lang,
             bool(time_arg), len(results), elapsed_ms,
-        )
-        logger.debug(
-            "[recall_memory] args=%s query=%r time=%r ids=%s",
-            args_dict, query, time_arg,
-            [r.get("id") for r in results],
         )
 
         if not results:
@@ -1246,6 +1246,7 @@ class ToolCallingMixin:
             _lang,
             fallback_nearest=fallback_nearest,
             window_listing=window_listing,
+            live_read=getattr(session_ref, "_is_openai_live", False) is True,
         )
         if recall_request_ok and kept_ids:
             sink = _recall_memory_ids_sink.get()
@@ -1266,6 +1267,7 @@ class ToolCallingMixin:
         *,
         fallback_nearest: bool = False,
         window_listing: bool = False,
+        live_read: bool = False,
     ) -> tuple[str, list[str]]:
         """Render recall hits through the shared entry point and return the ids
         that survived the token budget (so passive turn context only excludes
@@ -1287,6 +1289,9 @@ class ToolCallingMixin:
                 else RECALL_MEMORY_TOOL_FOUND_HEADER
             )
             budget = RECALL_RENDER_TOTAL_MAX_TOKENS
+        if live_read:
+            # Leave room for the tool name, JSON envelope and escaping.
+            budget = min(budget, 420)
         block = render_recall_block(
             results, _lang,
             header_template=_loc(header_table, _lang),

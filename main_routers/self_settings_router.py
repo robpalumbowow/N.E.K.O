@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 from main_logic.self_settings import cards
 from main_logic.self_settings.ledger import get_default_ledger
 from main_logic.self_settings.service import (
+    add_preset_change_genders,
     configure_host,
     mutation_warning_flags,
     persona_backup_cleanup_pending,
@@ -205,19 +206,33 @@ def _install_self_settings_host_hooks() -> None:
 _install_self_settings_host_hooks()
 
 
-def _guard_request(request: Request, *, require_json: bool = False) -> JSONResponse | None:
+def _guard_request(request: Request, *, changes: bool = False) -> JSONResponse | None:
+    """Refuse a request that is not the user's own; one that ``changes`` something also brings JSON and the token of this launch.
+
+    The console asks for changes through the plugin server, which adds the token (``console_proxy``).
+    """
     if not is_local_or_instance_authorized_request(request):
         return JSONResponse(
             {"success": False, "code": "local_access_required", "error": "Forbidden: local access only"},
             status_code=403,
         )
-    rejection = validate_local_browser_request(request, require_json=require_json)
+    rejection = validate_local_browser_request(request, require_json=changes)
     if rejection is not None:
         status_code, code, message = rejection
         return JSONResponse(
             {"success": False, "code": code, "error": message},
             status_code=status_code,
         )
+    if changes:
+        from main_routers.system_router import _shared as system_shared
+
+        if not system_shared._is_valid_local_csrf_token(
+            request.headers.get(system_shared._AUTOSTART_CSRF_HEADER, "")
+        ):
+            return JSONResponse(
+                {"success": False, "code": "csrf_validation_failed", "error": "Request could not be verified"},
+                status_code=403,
+            )
     return None
 
 
@@ -229,25 +244,26 @@ async def list_self_settings_changes(
     status: str | None = None,
 ):
     """List recent self-settings changes stored in the local SQLite ledger."""
-    denied = _guard_request(request, require_json=False)
+    denied = _guard_request(request)
     if denied is not None:
         return denied
     safe_limit = max(1, min(int(limit), 500))
     changes = await get_default_ledger().list_changes(
         limit=safe_limit,
-        lanlan_name=(lanlan_name or "").strip() or None,
+        character_name=(lanlan_name or "").strip() or None,
         status=(status or "").strip() or None,
     )
     for change in changes:
         if persona_backup_cleanup_pending(change):
             change["recovery_backup_cleanup_pending"] = True
+    await add_preset_change_genders(changes)
     return {"success": True, "changes": changes}
 
 
 @router.post("/changes/{change_id}/retry-backup-cleanup")
 async def retry_self_settings_backup_cleanup(change_id: str, request: Request):
     """Retry a pending persona cleanup by change ID. The server owns the entire selection."""
-    denied = _guard_request(request, require_json=True)
+    denied = _guard_request(request, changes=True)
     if denied is not None:
         return denied
     try:
@@ -264,7 +280,7 @@ async def retry_self_settings_backup_cleanup(change_id: str, request: Request):
 @router.get("/questions")
 async def list_self_settings_questions(request: Request):
     """List currently waiting self-settings confirmation cards (works with NekoPower off)."""
-    denied = _guard_request(request, require_json=False)
+    denied = _guard_request(request)
     if denied is not None:
         return denied
     return {"success": True, "questions": cards.waiting_rows()}
@@ -273,7 +289,7 @@ async def list_self_settings_questions(request: Request):
 @router.post("/changes/{change_id}/rollback")
 async def rollback_self_settings_change(change_id: str, request: Request):
     """Roll back a previously recorded self-settings change, returning 409 on drift unless forced."""
-    denied = _guard_request(request, require_json=True)
+    denied = _guard_request(request, changes=True)
     if denied is not None:
         return denied
 

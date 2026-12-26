@@ -89,11 +89,21 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
         from main_logic.role_runtime.actions import capture
 
         source = _callback_source(callback)
-        if source == "ambient":
-            limit_callback_freshness(callback)
-        callback[CALLBACK_ACTION_KEY] = capture(
+        if source == "ambient" and callback.get("plugin_push") and not settings.full_enabled():
+            # Plugins were promised that a push waits while she is resting and
+            # survives the user's next line. By default the pacing queue alone
+            # decides, with the deadlines documented for ``push_message``.
+            return
+        action = capture(
             self._host, "callback", source=source, scope="turn" if source == "ambient" else "role",
         )
+        if source == "ambient":
+            # Only optional openings on a live legacy host keep the original TTL.
+            # Results and reminders still need a ticket to survive TTL and check reloads.
+            if action.owner is None and action.current():
+                return
+            limit_callback_freshness(callback)
+        callback[CALLBACK_ACTION_KEY] = action
 
     def callback_input_busy(self, callbacks) -> bool:
         """Only observe speech here. The release filter already checked each ticket."""
@@ -380,7 +390,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
 
         action_note: optional; when non-empty it is appended to the tail of that
         AIMessage's content in _conversation_history (history-only — never enters
-        send_lanlan_response or TTS). Used to leave "what song was actually
+        send_character_response or TTS). Used to leave "what song was actually
         played / what content was shared / where it came from" as metadata for
         the LLM to see next turn, so when the user asks "what was that song just
         now" the AI isn't clueless — remembering only what it said but not what
@@ -444,7 +454,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
                 return False
             # Freeze commit turn_id: host.lock protects current_speech_id, outside
             # _proactive_write_lock. User preemption through handle_new_message/stream_text before
-            # send_lanlan_response could rotate sid, and its default current_speech_id lookup
+            # send_character_response could rotate sid, and its default current_speech_id lookup
             # would assign this proactive bubble to the user's new turn, mixing frontend grouping.
             # expected_speech_id already passed through phase2 and was just validated;
             # use that stable snapshot.
@@ -455,7 +465,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
             engagement_at_commit = getattr(host, "last_user_engagement_time", None)
             # Pin ordinary proactive output to its own origin.
             bridge.mark_turn_origin(host, commit_sid, 'proactive')
-            # Enter COMMITTING. send_lanlan_response rechecks after its own final await and
+            # Enter COMMITTING. send_character_response rechecks after its own final await and
             # before synchronous queue writing, preventing stale bubbles even if UI
             # engagement occurs during state.fire or Focus-bubble cleanup.
             #
@@ -484,7 +494,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
 
             token = bridge.conversation_reply_observation.set(observation)
             try:
-                published = await host.send_lanlan_response(
+                published = await host.send_character_response(
                     full_text,
                     is_first_chunk=True,
                     turn_id=commit_sid,
@@ -526,7 +536,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
             host._flush_ai_turn_text_to_tracker(turn_type="proactive_reply")
 
             if host.session and hasattr(host.session, '_conversation_history'):
-                # action_note enters history only, never frontend send_lanlan_response
+                # action_note enters history only, never frontend send_character_response
                 # or TTS. Empty full_text with nonempty notes currently cannot occur
                 # (proactive requires text), but concatenation still handles it defensively.
                 history_text = full_text
@@ -682,14 +692,9 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
             except Exception:
                 delay = 0.0
             if delay <= 0.0:
-                host._fire_task(host.trigger_agent_callbacks())
+                self.callbacks.wake()
             else:
-                try:
-                    bridge.asyncio.get_running_loop().call_later(
-                        delay, lambda: host._fire_task(host.trigger_agent_callbacks())
-                    )
-                except RuntimeError:
-                    host._fire_task(host.trigger_agent_callbacks())
+                self.callbacks.schedule_retry(host.pending_agent_callbacks, delay)
 
     def _is_voice_playing(self) -> bool:
         """Time-bounded read of the playback gate. Auto-clears a stuck
@@ -710,7 +715,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
             return False
         return True
 
-    def _schedule_proactive_retry(self, delay: float) -> None:
+    def _schedule_proactive_retry(self, delay: float) -> asyncio.TimerHandle | None:
         """Schedule a delayed ``trigger_agent_callbacks`` so a cb left in
         pending_agent_callbacks (e.g. the voice media-stream deferral path) is
         retried even when nothing else would drive it — the manager has already
@@ -721,12 +726,13 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
 
         host = self._host
         try:
-            bridge.asyncio.get_running_loop().call_later(
+            return bridge.asyncio.get_running_loop().call_later(
                 max(0.0, float(delay)),
-                lambda: host._fire_task(host.trigger_agent_callbacks()),
+                self.callbacks.wake,
             )
         except RuntimeError:
-            host._fire_task(host.trigger_agent_callbacks())
+            self.callbacks.wake()
+            return None
 
     def _can_release_proactive(self) -> bool:
         """Manager-release gate, mirroring the defer conditions in
@@ -793,6 +799,7 @@ class ProactiveDeliveryCoordinator(SessionCollaborator):
         host = self._host
         host._voice_playback_active = False
         host._voice_playback_started_ts = 0.0
+        self.callbacks.forget_tails()
         # end_session may run against a partially constructed manager (e.g.
         # teardown after an early start_session failure), so read the manager
         # defensively like the other teardown helpers on this path.

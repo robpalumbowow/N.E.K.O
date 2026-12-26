@@ -39,6 +39,7 @@ from tests.unit.nekopower.host_fakes import (
     outbox,
     pick_plugin,
     scripted_runtime,
+    untold,
     wait_status,
     wait_until,
 )
@@ -1472,7 +1473,7 @@ async def test_a_task_agent_whose_quota_is_used_up_fails_and_she_is_told(hosts, 
     # Counted before the first prompt: not one request went to the model,
     # and the session started for it is closed.
     assert llm.requests == []
-    await wait_until(lambda: not host.task_agents._runtime.core._sessions, what="the session being closed")
+    await wait_until(lambda: not host.task_agents._builtin_runtime.core._sessions, what="the session being closed")
     # Released on the host once its close comes back, a moment after the
     # runtime has let it go.
     await wait_until(lambda: host.task_agents.running == [], what="the session being released on the host")
@@ -1645,7 +1646,7 @@ async def test_a_task_agent_stopped_while_its_first_request_is_counted_gets_no_w
     closes: list[str] = []
 
     async def meter(commission_id: str) -> bool:
-        runtime = holder["host"].task_agents._runtime
+        runtime = holder["host"].task_agents._builtin_runtime
         close = runtime.close
 
         async def counted_close(session_id: str) -> None:
@@ -1662,7 +1663,7 @@ async def test_a_task_agent_stopped_while_its_first_request_is_counted_gets_no_w
 
     receipt = await host.dispatch("sort the photos", lanlan_name="Lan", lang="en")
     await wait_status(host, receipt.commission_id, "cancelled")
-    await wait_until(lambda: not host.task_agents._runtime.core._sessions, what="the session being closed")
+    await wait_until(lambda: not host.task_agents._builtin_runtime.core._sessions, what="the session being closed")
     await host.task_agents.settle()
 
     assert llm.requests == []
@@ -1690,7 +1691,7 @@ async def test_what_the_user_added_while_a_task_agent_came_up_stays_when_the_quo
 
     receipt = await host.dispatch("sort the photos", lanlan_name="Lan", lang="en")
     await wait_status(host, receipt.commission_id, "failed")
-    await wait_until(lambda: not host.task_agents._runtime.core._sessions, what="the session being closed")
+    await wait_until(lambda: not host.task_agents._builtin_runtime.core._sessions, what="the session being closed")
     # Until its session has been released on the host as well: that is
     # where the notes of a commission that is not queued would be dropped.
     await wait_until(lambda: receipt.commission_id not in host.task_agents._sessions, what="the session being released")
@@ -1698,7 +1699,7 @@ async def test_what_the_user_added_while_a_task_agent_came_up_stays_when_the_quo
 
     # Kept for when it is taken up again, as when the quota ran out before
     # anything was started.
-    assert host.task_agents._carried.get(receipt.commission_id) == ["顺便把重复的删掉"]
+    assert untold(host, receipt.commission_id) == ["顺便把重复的删掉"]
 
 
 async def test_a_meter_that_cannot_count_does_not_stop_the_work(hosts, tmp_path):

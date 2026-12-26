@@ -21,15 +21,19 @@ _DEFAULT = "恢复这款游戏的默认提示"
 
 
 @pytest.mark.asyncio
-async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tmp_path, monkeypatch):
+@pytest.mark.parametrize("full", [False, True], ids=["default", "explicit"])
+async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tmp_path, monkeypatch, full):
     from main_routers.game_router import runtime as games
 
-    monkeypatch.setenv("NEKO_ROLE_RUNTIME", "1")
+    if full:
+        monkeypatch.setenv("NEKO_ROLE_RUNTIME", "1")
+    else:
+        monkeypatch.delenv("NEKO_ROLE_RUNTIME", raising=False)
     monkeypatch.setattr(composition, "install", install_game.install)
     manager = SimpleNamespace(
         lanlan_name="A", user_language="zh-CN", send_status=AsyncMock(),
         session=object(), websocket=Mock(send_json=AsyncMock(), _neko_action_scope="controller"),
-        lanlan_basic_config={"A": {"_reserved": {"character_uid": "a" * 32}}},
+        character_basic_config={"A": {"_reserved": {"character_uid": "a" * 32}}},
         _config_manager=SimpleNamespace(app_docs_dir=tmp_path),
     )
     owner = runtime.get_runtime(manager)
@@ -58,7 +62,7 @@ async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tm
                  _route_activation_id="first", last_heartbeat_at=time.time())
     key = game_route_state._route_state_key("A", "badminton")
     monkeypatch.setitem(game_route_state._game_route_states, key, state)
-    entry = dict(match, session=FakeSession(), reply_chunks=[], lanlan_prompt="", user_language="zh-CN",
+    entry = dict(match, session=FakeSession(), reply_chunks=[], character_prompt="", user_language="zh-CN",
                  last_activity=time.time(), lock=asyncio.Lock(), instructions="stub")
     monkeypatch.setitem(games._game_sessions, games._game_session_key("A", "badminton", "m1"), entry)
 
@@ -74,7 +78,7 @@ async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tm
         before = len(records)
         event = {"kind": kind, "mode": "duel", "aim_duration": duration,
                  "currentState": {"game": "badminton", "mode": "duel"}}
-        await games._run_game_chat("badminton", "m1", event, lanlan_name="A")
+        await games._run_game_chat("badminton", "m1", event, character_name="A")
         assert len(records) == before + 1
         text, ctx = records[-1]
         assert "======以上为游戏事件输入======" in text
@@ -82,6 +86,17 @@ async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tm
         return ctx
 
     try:
+        # The live game session can precede the optional role registry.
+        from main_routers import shared_state
+
+        with monkeypatch.context() as startup:
+            startup.setitem(shared_state._state, "session_manager", shared_state._UNSET)
+            startup.setattr(games, "get_session_manager", shared_state.get_session_manager)
+            assert await aim() is None
+            startup.setattr(games, "get_session_manager", Mock(side_effect=RuntimeError("invalid registry")))
+            with pytest.raises(RuntimeError, match="invalid registry"):
+                await aim()
+
         assert not await command(f"「{_HIDE}」")
         assert not await command(_HIDE + "？")
         assert not await command(_HIDE + "，换个游戏吧")
@@ -107,6 +122,8 @@ async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tm
         for context in late.values():
             assert game_fact(context)["game_reaction"]["hints"] is False
         assert "badminton.startTutorial.charge" in say("怎么挥拍？")()
+        state["last_state"] = {"score": {"player": 9, "ai": 6}}
+        assert json.loads(say("这局比分是多少？")())["game_observation"]["score"] == {"player": 9, "ai": 6}
         assert await command("这局别剧透")
         assert await command(_DEFAULT)
         assert await answer(owner) == "applied"
@@ -119,12 +136,20 @@ async def test_badminton_opt_out_and_match_mute_control_the_existing_reaction(tm
         assert await aim(5.9) is None
         assert await aim(10.0) is None
         assert await aim(10.1, "very_long_aim") is None
+        with monkeypatch.context() as unknown:
+            unknown.setattr(install_game.game_hint, "choice", lambda owner, state: None)
+            assert game_fact(await aim())["game_reaction"] == {"hints": False, "spoilers": False}
         allowed = await aim()
-        page = game_fact(allowed)["gameTutorial"]
-        assert "topic_only" in page and "text" not in page
+        if full:
+            page = game_fact(allowed)["gameTutorial"]
+            assert "topic_only" in page and "text" not in page
+        else:
+            assert allowed is None  # The ordinary reaction ran without an automatic tutorial.
         assert await command("先别提示了")
-        assert '"hints":false' in allowed.request_ephemeral().content
-        monkeypatch.delenv("NEKO_ROLE_RUNTIME")
+        if full:
+            assert '"hints":false' in allowed.request_ephemeral().content
+        assert game_fact(await aim())["game_reaction"]["hints"] is False
+        monkeypatch.setenv("NEKO_ROLE_RUNTIME", "0")
         assert await aim() is None
     finally:
         await owner.aclose()

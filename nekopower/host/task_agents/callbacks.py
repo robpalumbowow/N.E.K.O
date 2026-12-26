@@ -40,7 +40,6 @@ from nekopower.host.permissions import (
 )
 from nekopower.host.plugin_runs import audited_run_entry
 from nekopower.host.preferences import feedback_text
-from nekopower.host.runtimes import RUNTIME_BUILTIN
 from nekopower.runtime_drivers import plugin_command_owner
 from .types import (
     logger,
@@ -53,6 +52,7 @@ from .types import (
     _Session,
     _may_be_a_record,
     answer_words,
+    answered_words,
     build_answers,
     format_permission_note,
     normalize_permission_note,
@@ -65,14 +65,16 @@ class CallbacksMixin:
 
     async def _ask(
         self, commission_id: str, question: dict[str, Any], *, at_answer: Callable[[], None] | None = None,
-        direct: _Session | None = None, allow_unload: bool = False,
+        direct: _Session | None = None, allow_unload: bool = False, call_id: str = "",
     ) -> dict[str, Any]:
         """Put a question to the user and wait for the answer.
 
         The commission is ``waiting_user`` meanwhile and ``working`` again
         afterwards. ``at_answer`` is done the moment the answer to this
         question is in (``answer``), with nothing awaited before: this
-        gets to go on only a while later.
+        gets to go on only a while later. ``call_id`` is the number of the
+        call of the tool that asks, which has the answer once that is over
+        (``_Session.handed``); until then it is still to be said.
         """
         session = direct or self._sessions.get(commission_id)
         if session is None:
@@ -95,7 +97,7 @@ class CallbacksMixin:
             )
             if not moved.applied or moved.commission is None:
                 raise RuntimeError(f"the commission cannot wait for the user ({moved.refusal})")
-            session.question, session.at_answer, session.question_id = future, at_answer, question["id"]
+            session.question, session.at_answer, session.question_id, session.asks = future, at_answer, question["id"], question
             if direct is None and allow_unload and question.get("kind") == "questions":
                 self._schedule_wait_unload(commission_id, session, question["id"])
             try:
@@ -105,10 +107,13 @@ class CallbacksMixin:
                 return answer
             finally:
                 self._cancel_wait_unload(commission_id)
-                session.question, session.at_answer = None, None
+                given = [session.answered] if session.answered is not None else []
+                session.question, session.at_answer, session.asks, session.answered = None, None, {}, None
                 if session.question_id == question["id"]:
                     # (Not what a report asked meanwhile, should there be one.)
                     session.question_id = ""
+                # (Before anything else here may fail: that call's end says what became of it either way.)
+                session.handed += [(call_id, word) for word in given]
                 # Back to working only from waiting: a commission stopped,
                 # unloaded for idle wait, or failed stays as it is.
                 if not session.unloaded_for_wait:
@@ -141,25 +146,10 @@ class CallbacksMixin:
     async def _unload_idle_waiter(self, commission_id: str, session: _Session, question_id: str) -> None:
         """Unload a long-waiting ask_user runtime session when no background jobs/monitors/children are active."""
         from nekopower.host.ledger import ACTIVE_STATUSES
-        from nekopower.host.runtimes import RUNTIME_BUILTIN
-
-        def _live_session() -> Any:
-            if session.runtime_name != RUNTIME_BUILTIN:
-                return None
-            builtin = self._runtimes.get(RUNTIME_BUILTIN)
-            core = getattr(builtin, "_core", None) if builtin is not None else None
-            return getattr(core, "_sessions", {}).get(session.session_id) if core is not None else None
 
         def _has_active_bg() -> bool:
-            live = _live_session()
-            if live is not None:
-                return bool(
-                    live.jobs.running()
-                    or live.jobs.waking()
-                    or live.monitors.active_monitors()
-                    or live.monitors.waking()
-                )
-            return session.waking_jobs > 0
+            live = self._runtimes.live_view(session.session_id)
+            return live.background_activity() if live is not None else session.waking_jobs > 0
 
         if (
             self._closed
@@ -175,8 +165,8 @@ class CallbacksMixin:
         children = await self._ledger.select(parent_id=commission_id)
         if any(child.status in ACTIVE_STATUSES for child in children):
             return
-        live_sess = _live_session()
-        if live_sess is not None and getattr(live_sess, "_ephemeral_tasks", None):
+        live = self._runtimes.live_view(session.session_id)
+        if live is not None and live.answers_aside():
             # Defer unload while an ephemeral side-question is in flight so it finishes cleanly.
             self._schedule_wait_unload(commission_id, session, question_id)
             return
@@ -193,7 +183,6 @@ class CallbacksMixin:
             return
         session.unloaded_for_wait = True
         session.unloaded_question_id = question_id
-        session.keep_notes = True
         try:
             await self._close_session(session)
         except asyncio.CancelledError:
@@ -205,19 +194,17 @@ class CallbacksMixin:
                 # and deliver any answer stashed during the failed close handoff.
                 session.unloaded_for_wait = False
                 session.unloaded_question_id = ""
-                session.keep_notes = False
-                stashed, session.unloaded_answer = session.unloaded_answer, None
-                if stashed is not None:
-                    ans_text, _qid, ans_selected, ans_in_chat = stashed
+                answered = next(
+                    (word for word in self._untold.of(commission_id) if word.kind == "answer" and word.question_id == question_id), None
+                )
+                if answered is not None:
+                    # The tool that asked takes it after all, as it reads one. (Settled as any it is given, ``_ask``.)
+                    answered.give_to(session)
+                    session.answered = answered
                     if session.at_answer is not None:
                         session.at_answer()
                     session.question.set_result(
-                        {
-                            "text": ans_text,
-                            "choice": None,
-                            "selected": ans_selected,
-                            "replied_in_chat": ans_in_chat,
-                        }
+                        {"choice": None, **{key: answered.raw.get(key) for key in ("text", "selected", "replied_in_chat")}}
                     )
             else:
                 # Callback was already cancelled before close raised: retry close so
@@ -246,8 +233,7 @@ class CallbacksMixin:
         if not self._closed and self._sessions.get(commission_id) is session and not session.closing:
             # Give up on the runtime handle and release the slot so cold resume
             # can take over if the user already answered or answers later.
-            unloaded, session.unloaded_answer = session.unloaded_answer, None
-            await self._release_and_handoff_closed_answer(commission_id, unloaded=unloaded)
+            await self._release(commission_id)
 
     async def _note_tool_answer(self, commission_id: str, question: dict[str, Any], answer: dict[str, Any]) -> None:
         """Put on record that the user answered what a tool asked (``tool_answered``), for the timeline.
@@ -261,8 +247,11 @@ class CallbacksMixin:
         choice = answer.get("choice")
         payload: dict[str, Any] = {"question_kind": kind, "choice": choice if isinstance(choice, str) else ""}
         if kind == "questions":
-            # With what was picked with a button, where the answer came so.
-            payload["text"] = answer_words(answer) if answer.get("selected") else str(answer.get("text") or "")
+            # With what was picked with a button, where the answer came so: as the options read, the
+            # same as where the user answers after its session closed (``_answer_closed``).
+            text = str(answer.get("text") or "")
+            built = build_answers(list(question.get("questions") or []), text, answer.get("selected"))
+            payload["text"] = answered_words(built, text, answer.get("selected"))
         try:
             await self._ledger.append_event(commission_id, "tool_answered", payload)
         except asyncio.CancelledError:
@@ -429,7 +418,7 @@ class CallbacksMixin:
         category = payload.get("category")
         if category not in {"workdir_files", "outside_read", "outside_write", "run_command", "other"}:
             return {"allow": False}
-        if not native and session.runtime_name != RUNTIME_BUILTIN and tool != "web_fetch":
+        if not native and tool != "web_fetch" and self._runtimes.live_capabilities(session.runtime_name).native_tools:
             return {"allow": False}
         scope_ref = payload.get("scope_ref")
         if not isinstance(scope_ref, str) or len(scope_ref) != 64 or any(c not in "0123456789abcdef" for c in scope_ref):
@@ -595,6 +584,11 @@ class CallbacksMixin:
             # What was kept for task agents is read like the files a task
             # agent works on: nobody is asked.
             category = "workdir_files"
+        if (writes or category == "outside_write") and self._asked_in_to_read(session_id):
+            # Its runtime has tools of its own to write with, and was told to leave them alone.
+            from config.prompts.prompts_nekopower_partners import PARTNER_WRITE_REFUSED
+
+            return {"allow": False, "reason": PARTNER_WRITE_REFUSED}
         if isinstance(path, str) and path and (writes or category == "outside_write"):
             # A task agent in a git worktree writes there and not in its
             # project's directory, and nobody writes in the worktree of another.
@@ -643,14 +637,14 @@ class CallbacksMixin:
                 return ruled
 
         plugin_driver = None
-        if category == "run_command" and self._runtimes.installed_driver is not None:
+        if category == "run_command":
             plugin_command = str(payload.get("command") or "")
             owner = plugin_command_owner(plugin_command)
             if owner is not None:
                 plugin_driver = self._runtimes.driver_for(owner)
                 if plugin_driver is None:
-                    # A replacement driver cannot approve another provider's
-                    # plugin, even under a blanket run_command grant.
+                    # Nobody else can approve the plugin of a runtime that is
+                    # not registered, even under a blanket run_command grant.
                     return {"allow": False}
 
         if self._space is not None and category == "run_command":
@@ -692,7 +686,7 @@ class CallbacksMixin:
         if before_check is not None:
             before_check(category)
         session = self._sessions.get(session_id)
-        if session is not None and session.runtime_name == RUNTIME_BUILTIN:
+        if session is not None and not self._runtimes.live_capabilities(session.runtime_name).native_tools:
             decision = await self._permissions.check_builtin(session_id, category, detail=detail, writes=writes, recipient=recipient)
         else:
             stock_tool = (
@@ -864,10 +858,12 @@ class CallbacksMixin:
         session_id = self._at_work_in(session_id)
         questions = list(payload.get("questions") or [])
         active_jobs = int(payload.get("active_jobs") or 0)
+        call_id = str(payload.get("tool_call_id") or "")
         answer = await self._ask(
             session_id,
             {"kind": "questions", "questions": questions},
             allow_unload=(active_jobs <= 0),
+            call_id=call_id,
         )
         text = str(answer.get("text") or "")
         answers = build_answers(questions, text, answer.get("selected"))
@@ -880,10 +876,25 @@ class CallbacksMixin:
             # should it be handed back (``_handed_back``), as the answer to
             # a report does. (Not a permission or how much may be used:
             # those are no words for the commission's work.)
+            noted: dict[str, Any] = {"text": said, "asked_by_tool": True}
+            shown = answered_words(answers, text, answer.get("selected"))
+            if shown != said:
+                # As the journal shows it: the options as they read (an option handed back by its value).
+                # The text goes back with the commission as it always did.
+                noted["said"] = shown
             try:
-                await self._ledger.append_event(session_id, "answered", {"text": said, "asked_by_tool": True})
+                # (In place of what is there to be said should the call come to nothing: another session is told it once.)
+                given = next((word for of, word in live.handed if of == call_id), None)
+                await self._ledger.to_tell_add(
+                    session_id, "answer", said, noted=("answered", noted), has_it=live.session_id,
+                    again_of=given.id if given is not None else None, more={"asked": given.asked} if given is not None else None,
+                    tainted=given is not None and given.tainted,
+                )
             except Exception:  # noqa: BLE001 - the answer is the tool's all the same
                 logger.warning("noting what the user answered a copy failed", exc_info=True)
+                for of, word in live.handed:
+                    if of == call_id:
+                        word.only_here = True
         return answers
 
     @staticmethod
@@ -1034,6 +1045,7 @@ class CallbacksMixin:
                 "questions": questions,
                 "output_hint": plan_output_hint,
             },
+            call_id=str(payload.get("tool_call_id") or ""),
         )
         text = str(answer.get("text") or "").strip()
         choice = str(answer.get("choice") or "").strip().lower()
@@ -1254,6 +1266,8 @@ class CallbacksMixin:
         await self._agents_still_at_work(session_id, payload)
         if payload.get("create_pr") is True:
             await self._authorize_pr_report(session_id, payload)
+        if payload.get("status") == "ready":
+            await self._note_pr_asked(session_id, payload.get("create_pr") is True)
         duty = payload.get("duty")
         if not isinstance(duty, str) or not duty.strip():
             return None
@@ -1274,6 +1288,10 @@ class CallbacksMixin:
         session = self._sessions.get(commission_id)
         commission = await self._ledger.get(commission_id)
         tree_id = self._tree_of.get(commission_id)
+        tree = await self._ledger.get_tree(tree_id) if tree_id is not None else None
+        if tree is not None and tree.no_pr_any_more and tree.commission_id == commission_id:
+            # Nothing is published, so nobody is asked whether it may be: the user is told why (``_note_pr_asked``).
+            return
         if (
             session is None or not session.pr_repository or tree_id is None or commission is None
             or not commission.pr_auto_allowed or commission.parent_id is not None
@@ -1297,6 +1315,32 @@ class CallbacksMixin:
         rules = self._permissions.current_rules(commission_id, "github_pr")
         session.pr_permit = lambda: rules() and self._tree_of.get(commission_id) == tree_id
         self._permissions.release_grant(decision.grant_id)
+
+    async def _note_pr_asked(self, session_id: str, asked: bool) -> None:
+        """Have the worktree of a commission landed by a pull request from here on where a report that it is done asks for one; either way again where a later one does not.
+
+        On record with the worktree: a commission may end otherwise than by
+        that report (with a later run that reports nothing, in another
+        session, after it failed), and is not landed some other way by that,
+        which nobody chose. The user is asked then (``REASON_PR_APPROVAL``).
+        """
+        commission_id = self._held_by.get(session_id)
+        session, tree_id = self._sessions.get(commission_id), self._tree_of.get(commission_id)
+        if session is None or tree_id is None:
+            return
+        try:
+            # (Not whether this session was offered any: it may have gone on after its worktree could go by none.)
+            row = await self._ledger.get_tree(tree_id)
+            if row is None or row.commission_id not in (None, commission_id) or row.pr_url or not (row.pr_optional or row.pr_asked or not row.pr_repository):
+                # Another's (of the one that started this task agent), or gone by one already, or to, as its project has it.
+                return
+            # (One that can go by none any more is noted to have asked all the same: the user is told, ``_no_pr_any_more``.)
+            await self._ledger.update_tree(tree_id, pr_optional=int(bool(row.pr_repository) and not asked), pr_asked=int(asked))
+        except Exception:
+            if asked:
+                # Not known to have asked, it might be landed otherwise: it is told, and reports again.
+                raise
+            logger.warning("noting that a report asked for no pull request failed; the user is asked", exc_info=True)
 
     async def _own_duty(self, session_id: str, duty: str) -> dict[str, Any] | None:
         """Write what a session says it takes on its card; returns what its task agent is told, if anything.
@@ -1336,8 +1380,8 @@ class CallbacksMixin:
         return (
             getattr(commission, "origin_trust_tier", "T0") == "T2"
             or commission.id in self._tainted_commissions
-            or bool(self._pending_input_taint.get(commission.id))
-            or bool(parent_id and self._pending_input_taint.get(parent_id))
+            or self._tainted_on_its_way(commission.id)
+            or bool(parent_id) and self._tainted_on_its_way(parent_id)
             or bool(commission.session_id and commission.session_id in self._tainted_sessions)
             or bool(parent_id and parent_id in self._tainted_commissions)
             or bool(parent_sid and parent_sid in self._tainted_sessions)
