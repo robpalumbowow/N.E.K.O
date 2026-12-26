@@ -654,18 +654,16 @@ _WORLDROUTER_REASONING = RouterReasoningConfig(
     },
 )
 # Hopscotch (api.hopscotchlabs.ai/v1). Ids name the serving provider (z-ai/glm-5.3); a bare id
-# returns 400. Observed (2026-12-17, reasoning tokens on short logic prompts):
-#   - z-ai/glm-5.3 thinks by default (69-94). The registered GLM form thinking:{type:disabled}
-#     returns 400, as does reasoning_effort=none; reasoning:{effort:none} and enable_thinking
-#     are ignored. Top-level reasoning_effort=low gives 0 (3/3) and high is accepted (low|high|max
-#     only), so the effort table replaces both registered forms.
+# returns 400. Observed (reasoning tokens, re-measured 2026-12-26):
+#   - z-ai/glm-5.3 and z-ai/glm-5.3-flash think by default (120-170 on arithmetic, 350-870 and
+#     9-18 s on a plain chat question). thinking:{type:disabled} and reasoning_effort=none return
+#     400; reasoning:{effort:none} is ignored. Top-level reasoning_effort=low is the floor: 1-8
+#     on chat and JSON extraction, 20-180 on logic / arithmetic; high gives 50-65 on arithmetic.
+#   - glm-5.3 is registered with the thinking block, so the effort table replaces both of its
+#     forms; glm-5.3-flash is registered with reasoning_effort=low, which passes through as is.
 #   - Tools work with reasoning_effort low and high (finish_reason tool_calls).
-#   - z-ai/glm-5.3-flash (the conversation / vision / agent default, GLM-5.3 takes no images)
-#     resolves to the registered glm-5.3-flash entry; its reasoning_effort=low passes through as
-#     is (1-3 reasoning tokens, image_url and tools work). It also answers 400 to
-#     thinking:{type:disabled}, which its entry does not send.
-#   - z-ai/glm-5.1 and z-ai/glm-5.2 accept the registered GLM forms (2026-12-20):
-#     thinking:{type:disabled} gives 0 reasoning tokens, thinking:{type:enabled} 121-125.
+#   - z-ai/glm-5.1 and z-ai/glm-5.2 accept the registered GLM forms: thinking:{type:disabled}
+#     gives 0, thinking:{type:enabled} 120-400.
 # Only these measured ids are aliased onto registry entries; any other z-ai/ id stays
 # unregistered and sends no thinking body.
 HOPSCOTCH_REASONING_EFFORT: dict[str, tuple[str, str]] = {

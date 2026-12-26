@@ -354,13 +354,12 @@ DEFAULT_ASSIST_API_PROFILES = {
     },
     'hopscotch': {
         'OPENROUTER_URL': "https://api.hopscotchlabs.ai/v1",
-        # Images go to the chat, vision and agent models; GLM-5.3 takes no image input (400 on
-        # image_url, measured 2026-12-17 and 2026-12-20), GLM-5.3-Flash does.
         'CONVERSATION_MODEL': "z-ai/glm-5.3-flash",
-        'MEMORY_MODEL': "z-ai/glm-5.3",
-        'RECOGNITION_MODEL': "z-ai/glm-5.3",
-        'DECISION_MODEL': "z-ai/glm-5.3",
-        'DECISION_PROTOCOL': "chat_fallback",
+        'MEMORY_MODEL': "z-ai/glm-5.3-flash",
+        'RECOGNITION_MODEL': "z-ai/glm-5.3-flash",
+        'DECISION_MODEL': "typesafe/jev-1.14.0",
+        'DECISION_PROTOCOL': "systemone",
+        'DECISION_URL': "https://api.hopscotchlabs.ai/v1/systemone",
         'VISION_MODEL': "z-ai/glm-5.3-flash",
         'AGENT_MODEL': "z-ai/glm-5.3-flash",
     },

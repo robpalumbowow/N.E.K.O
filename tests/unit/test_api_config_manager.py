@@ -680,7 +680,7 @@ class TestHopscotchResolution:
             resolved = config_manager.get_model_api_config(task)
             assert resolved['api_key'] == hs_key, task
             assert resolved['base_url'] == 'https://api.hopscotchlabs.ai/v1', task
-            expected = 'z-ai/glm-5.3-flash' if task in ('conversation', 'vision', 'agent') else 'z-ai/glm-5.3'
+            expected = 'typesafe/jev-1.14.0' if task == 'decision' else 'z-ai/glm-5.3-flash'
             assert resolved['model'] == expected, task
             assert resolved['provider_type'] == 'openai_compatible', task
 

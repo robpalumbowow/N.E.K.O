@@ -597,7 +597,7 @@ def test_nodecode_focus_turn_keeps_low_effort_when_tools_are_sent():
 @pytest.mark.unit
 def test_hopscotch_glm_sends_top_level_effort_both_ways():
     """Hopscotch answers 400 to GLM's registered thinking:{type:disabled}, so z-ai/glm-5.3 gets
-    reasoning_effort=low regularly (0 reasoning tokens) and high on Focus (measured 2026-12-17)."""
+    reasoning_effort=low regularly (the floor there) and high on Focus (measured 2026-12-26)."""
     from config.api_profiles import DEFAULT_ASSIST_API_PROFILES
 
     profile = DEFAULT_ASSIST_API_PROFILES['hopscotch']
@@ -621,7 +621,7 @@ def test_hopscotch_glm_sends_top_level_effort_both_ways():
 
 @pytest.mark.unit
 def test_hopscotch_glm_flash_keeps_the_registered_low_effort():
-    """z-ai/glm-5.3-flash (conversation / vision / agent) maps onto glm-5.3-flash, whose low effort Hopscotch accepts."""
+    """z-ai/glm-5.3-flash (every chat slot's default) maps onto glm-5.3-flash, whose low effort Hopscotch accepts."""
     model = 'z-ai/glm-5.3-flash'
     assert P.resolve_router_model(model, _dialect(HOPSCOTCH)) == 'glm-5.3-flash'
     bodies, _ = _wire_bodies(model, HOPSCOTCH, ({},))
